@@ -44,3 +44,7 @@ ctest --test-dir build -C Release --output-on-failure
 ```powershell
 .\dist\Graphium.exe --script roteiro.pzc modelo.graphium saida.graphium
 ```
+
+## Licença
+
+Distribuído sob a licença MIT. Consulte o arquivo [LICENSE](LICENSE) para mais detalhes.
