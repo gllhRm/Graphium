@@ -1,6 +1,17 @@
-# Graphium
+<p align="center">
+  <img src="docs/logo.png" alt="Graphium" width="140" />
+</p>
 
-Graphium é um aplicativo Windows para editar dados experimentais, calcular resultados estatísticos e montar figuras científicas. A implementação usa C++20, Win32 e GDI+.
+<h1 align="center">Graphium</h1>
+
+<p align="center">
+  <strong>Análise bioestatística, ajuste de curvas não lineares e visualização científica nativa para Windows.</strong><br/>
+  Desenvolvido em C++20, Win32 e GDI+ com suporte a tabelas e roteiros do GraphPad Prism 8.
+</p>
+
+---
+
+Graphium é um aplicativo Windows nativo e leve para organizar dados experimentais em oito famílias de tabelas (`XY`, `Colunas`, `Agrupada`, `Contingência`, `Sobrevivência`, `Partes de um todo`, `Múltiplas variáveis` e `Hierárquica`), executar análises estatísticas paramétricas, não paramétricas, ANOVAs e modelos mistos REML, ajustar regressões lineares e não lineares (incluindo equações personalizadas implícitas e diferenciais), gerar gráficos de qualidade editorial e automatizar fluxos de pesquisa em lote.
 
 ## Executar
 
