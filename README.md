@@ -45,6 +45,10 @@ ctest --test-dir build -C Release --output-on-failure
 .\dist\Graphium.exe --script roteiro.pzc modelo.graphium saida.graphium
 ```
 
+## Créditos
+
+Desenvolvido com assistência dos agentes de engenharia de software **OpenAI Codex** e **Antigravity (Google DeepMind)**.
+
 ## Licença
 
 Distribuído sob a licença MIT. Consulte o arquivo [LICENSE](LICENSE) para mais detalhes.
