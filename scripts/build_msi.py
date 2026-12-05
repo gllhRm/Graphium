@@ -11,9 +11,9 @@ EXE_PATH = DIST / "Graphium.exe"
 ICON_PATH = ROOT / "assets" / "graphium.ico"
 README_PATH = ROOT / "README.md"
 LICENSE_PATH = ROOT / "LICENSE"
-MSI_PATH = DIST / "Graphium-1.2.0-x64.msi"
+MSI_PATH = DIST / "Graphium-1.2.1-x64.msi"
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 UPGRADE_CODE = "{B7A6F4C0-8E2B-4E91-9A2D-7F3E912C4B10}"
 
 

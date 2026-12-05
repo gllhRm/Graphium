@@ -150,7 +150,7 @@ void fill_rounded(HDC dc, RECT bounds, COLORREF bg_color, COLORREF border_color,
 void enable_rounded_window(HWND hwnd) {
     if (const auto dwm = LoadLibraryW(L"dwmapi.dll")) {
         using Fn = HRESULT(WINAPI*)(HWND, DWORD, const void*, DWORD);
-        if (const auto set_attr = reinterpret_cast<Fn>(GetProcAddress(dwm, "DwmSetWindowAttribute"))) {
+        if (const auto set_attr = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")))) {
             const DWORD pref = 2; // DWMWCP_ROUND
             set_attr(hwnd, 33, &pref, sizeof(pref)); // DWMWA_WINDOW_CORNER_PREFERENCE
         }
@@ -2994,7 +2994,7 @@ void App::configure_graph(const Graph* editing) {
         throw std::runtime_error("Para exibir uma faixa, vincule uma regressão linear ou polinomial a um gráfico XY.");
     }
     if (const auto expected = linked_plot_method(g.kind)) {
-        if ((g.kind != PlotKind::histogram && g.kind != PlotKind::qq_plot || linked) && method != *expected) {
+        if (((g.kind != PlotKind::histogram && g.kind != PlotKind::qq_plot) || linked) && method != *expected) {
             throw std::runtime_error("Vincule uma análise do mesmo tipo ao gráfico.");
         }
     } else if (linked && (!is_fit(method) || (g.kind != PlotKind::scatter && g.kind != PlotKind::line))) {
@@ -3328,7 +3328,7 @@ void App::handle(int id) {
         }
         break;
     case Command::about:
-        MessageBoxW(hwnd, L"Graphium\nAnálise de dados e figuras científicas\nImplementação nativa em C++20.",
+        MessageBoxW(hwnd, L"Graphium 1.2.1\nAnálise de dados e figuras científicas\nImplementação nativa em C++20.",
                     L"Sobre Graphium", MB_OK | MB_ICONINFORMATION);
         break;
     case view_data: case view_results: case view_graphs: case view_layouts:
@@ -3366,8 +3366,12 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
                 if (nav_was || hov_was) InvalidateRect(app->navigation, nullptr, FALSE);
                 if (chart_was && (app->pane == Graphs || app->pane == Layouts)) InvalidateRect(app->canvas, nullptr, FALSE);
                 if (tbl_was && app->pane == Data && app->animations.highlight_row_end > app->animations.highlight_row_begin) {
-                    ListView_RedrawItems(app->report, static_cast<int>(app->animations.highlight_row_begin),
-                                         static_cast<int>(app->animations.highlight_row_end - 1));
+                    const int item_count = ListView_GetItemCount(app->report);
+                    if (item_count > 0) {
+                        const int first = std::clamp(static_cast<int>(app->animations.highlight_row_begin), 0, item_count - 1);
+                        const int last = std::clamp(static_cast<int>(app->animations.highlight_row_end - 1), 0, item_count - 1);
+                        if (first <= last) ListView_RedrawItems(app->report, first, last);
+                    }
                 }
                 if (!still && app->timer_running) {
                     KillTimer(hwnd, App::animation_timer_id);
@@ -3529,7 +3533,7 @@ void register_class(HINSTANCE instance, WNDPROC wndproc, const wchar_t* name, HB
 int start(HINSTANCE instance, int show, const wchar_t* cli) {
     if (const auto user32 = GetModuleHandleW(L"user32.dll")) {
         using DpiFn = BOOL(WINAPI*)(HANDLE);
-        if (const auto set_dpi = reinterpret_cast<DpiFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"))) {
+        if (const auto set_dpi = reinterpret_cast<DpiFn>(reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")))) {
             set_dpi(reinterpret_cast<HANDLE>(-4)); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
         }
     }

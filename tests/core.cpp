@@ -3381,6 +3381,117 @@ void test_pe_subsystem(const wchar_t* argv0) {
     check(u16(opt + 0x44) == 2, "Graphium.exe PE Subsystem is not WINDOWS_GUI (2)");
 }
 
+void test_gate2_adversarial() {
+    auto expect_throw = [](auto&& fn, const char* reason) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, reason);
+    };
+
+    // 1. Volcano plot with p = 0.0 underflow must keep -log10(p) scale
+    {
+        Project p;
+        auto t = new_table(L"VolcanoUnderflow", TableKind::xy);
+        t.id = p.id();
+        t.columns = {{L"Log2FC", Role::x}, {L"p", Role::value}, {L"Gene", Role::label}};
+        t.rows = {
+            {{L"2.5"}, {L"0"}, {L"GENE1"}},
+            {{L"-2.1"}, {L"0.001"}, {L"GENE2"}},
+            {{L"0.1"}, {L"0.5"}, {L"GENE3"}}
+        };
+        p.tables.push_back(t);
+        Graph g{p.id(), t.id, L"Vulcão", PlotKind::volcano};
+        const auto fig = draw_graph(p, g, 800, 520);
+        std::size_t dots = 0, labels = 0;
+        for (const auto& s : fig.shapes) {
+            if (s.data_mark && s.kind == Shape::Kind::dot) ++dots;
+            if (s.data_mark && s.kind == Shape::Kind::text && (s.text == L"GENE1" || s.text == L"GENE2")) ++labels;
+        }
+        check(dots == 3 && labels == 2, "volcano plot with p = 0.0 did not preserve -log10(p) significance");
+    }
+
+    // 2. Diagnostic test on boundary 2x2 tables (zero FN / zero FP / zero TN)
+    {
+        auto t = new_table(L"DiagBoundary", TableKind::contingency);
+        t.id = 1;
+        t.rows = {{{L"Pos"}, {L"10"}, {L"2"}}, {{L"Neg"}, {L"0"}, {L"8"}}};
+        const auto r = calculate(t, Method::diagnostic_test, {1, 2});
+        check(r.rows.size() >= 8 && !r.rows[0][1].empty() && r.rows[0][1] != L"NaN",
+              "diagnostic test failed on boundary fn=0 table");
+    }
+
+    // 3. Render every PlotKind (0..23) on empty and 1-row tables without crashing
+    for (int k = 0; k <= static_cast<int>(PlotKind::horizontal_bars); ++k) {
+        const auto kind = static_cast<PlotKind>(k);
+        for (const int rows : {0, 1}) {
+            Project p;
+            TableKind tk = TableKind::column;
+            if (kind == PlotKind::area_plot || kind == PlotKind::scatter || kind == PlotKind::line || kind == PlotKind::volcano) {
+                tk = TableKind::xy;
+            } else if (kind == PlotKind::survival) {
+                tk = TableKind::survival;
+            } else if (kind == PlotKind::pie || kind == PlotKind::donut) {
+                tk = TableKind::parts;
+            } else if (kind == PlotKind::grouped || kind == PlotKind::stacked || kind == PlotKind::grouped_dots) {
+                tk = TableKind::grouped;
+            }
+            auto t = new_table(L"Edge", tk);
+            t.id = p.id();
+            if (rows == 1) {
+                std::vector<Cell> r(t.columns.size(), Cell{L"1"});
+                if (t.columns[0].role == Role::label) r[0].text = L"R1";
+                t.rows.push_back(std::move(r));
+            }
+            p.tables.push_back(t);
+            Graph g{p.id(), t.id, L"EdgeGraph", kind};
+            const auto fig = draw_graph(p, g, 640, 400);
+            check(fig.width == 640 && fig.height == 400 && !fig.shapes.empty(), "draw_graph crashed or returned empty figure on edge table");
+        }
+    }
+
+    // 4. animate_figure with out-of-range and NaN progress
+    {
+        Project p;
+        auto col = new_table(L"AnimEdge", TableKind::column);
+        col.id = p.id();
+        col.rows = {{{L"5"}, {L"9"}}};
+        p.tables.push_back(col);
+        Graph g{p.id(), col.id, L"Anim", PlotKind::bars};
+        const auto target = draw_graph(p, g, 800, 500);
+        for (const double prog : {-0.5, 0.0, 0.5, 1.0, 1.5, std::numeric_limits<double>::quiet_NaN()}) {
+            const auto anim = animate_figure(target, prog);
+            check(anim.shapes.size() == target.shapes.size(), "animate_figure shape count mismatch on edge progress");
+            for (const auto& s : anim.shapes) {
+                check(std::isfinite(s.x) && std::isfinite(s.y) && std::isfinite(s.a) && std::isfinite(s.b),
+                      "animate_figure produced non-finite coordinates");
+            }
+        }
+    }
+
+    // 5. Adversarial invalid statistical inputs must throw cleanly
+    {
+        auto xy = new_table(L"BadStats", TableKind::xy);
+        xy.id = 1;
+        xy.rows = {{{L"1"}, {L"2"}, {L"0"}}, {{L"2"}, {L"1"}, {L"-1"}}, {{L"3"}, {L"0"}, {L"2"}}};
+        expect_throw([&] { calculate(xy, Method::logistic_regression, {1}); }, "logistic_regression accepted non-binary Y=2");
+        expect_throw([&] { calculate(xy, Method::poisson_regression, {2}); }, "poisson_regression accepted negative Y");
+
+        auto col = new_table(L"BadCol", TableKind::column);
+        col.id = 1;
+        col.rows = {{{L"0"}, {L"5"}}, {{L"2"}, {L"4"}}, {{L"3"}, {L"6"}}};
+        expect_throw([&] { calculate(col, Method::ratio_paired_t, {0, 1}); }, "ratio_paired_t accepted zero value");
+        Analysis ln_norm{1, col.id, L"LnNorm", static_cast<unsigned>(Method::normality_tests), {0}, 1.0};
+        const auto ln_res = analyze(col, ln_norm);
+        check(!ln_res.rows.empty() && ln_res.rows[0][2] == L"N/D" &&
+              ln_res.note.find(L"lognormalidade exige Y > 0") != std::wstring::npos,
+              "lognormality test did not mark non-positive sample as N/D");
+    }
+}
+
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -3425,6 +3536,7 @@ int wmain(int argc, wchar_t** argv) {
         test_tutorials();
         test_presets();
         test_animations();
+        test_gate2_adversarial();
         test_pe_subsystem(argc > 0 ? argv[0] : nullptr);
         if (argc > 1) test_installation(argv[1]);
         std::cout << "Native core checks passed.\n";

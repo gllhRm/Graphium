@@ -202,5 +202,5 @@ All presets enforce the Swiss palette and typography guardrails (`#FFFFFF` paper
 ## 8. Persistence, Packaging & Verification
 
 - **Project Format**: `GRAPHM17` (`src/project.cpp`) persists `Graph::preset`, `stroke_width`, `marker_radius`, `title_size`, and all expanded enum ranges while maintaining backward-compatible loading of `GRAPHM01`–`GRAPHM16`.
-- **MSI Packaging (`scripts/build_msi.py`)**: Builds `dist/Graphium-1.2.0-x64.msi` (`VERSION = "1.2.0"`, preserved `UPGRADE_CODE = "{B7A6F4C0-8E2B-4E91-9A2D-7F3E912C4B10}"`, Start Menu & Desktop shortcuts, `.graphium` file association, and `GraphiumDocsComp` bundling `README.md` and `LICENSE`).
-- **Verification**: Validated via `tests/core.cpp` (unit, edge-case, `GRAPHM16`/`GRAPHM17` roundtrip, and 59-file `SampleData` installation checks), `build.ps1 -Test -Msi -PrismSamples`, and `PE Subsystem == 2` verification on `dist/Graphium.exe`.
+- **MSI Packaging (`scripts/build_msi.py`)**: Builds `dist/Graphium-1.2.1-x64.msi` (`VERSION = "1.2.1"`, preserved `UPGRADE_CODE = "{B7A6F4C0-8E2B-4E91-9A2D-7F3E912C4B10}"`, Start Menu & Desktop shortcuts, `.graphium` file association, and `GraphiumDocsComp` bundling `README.md` and `LICENSE`).
+- **Verification**: Validated via `tests/core.cpp` (unit, edge-case, Gate 2 adversarial hardening via `test_gate2_adversarial()`, `GRAPHM16`/`GRAPHM17` roundtrip, and 59-file `SampleData` installation checks), `build.ps1 -Test -Msi -PrismSamples`, and `PE Subsystem == 2` verification on `dist/Graphium.exe`.

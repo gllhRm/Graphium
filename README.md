@@ -24,7 +24,7 @@
 
 ## Instalação
 
-Baixe o instalador padrão **Windows x64 (`.msi`)** na página de [Releases](https://github.com/gllhRm/Graphium/releases) (`Graphium-1.2.0-x64.msi`). A instalação configura o aplicativo diretamente no sistema (Menu Iniciar, Área de Trabalho e associação de arquivos `.graphium`), executando de forma nativa sem depender de terminal aberto.
+Baixe o instalador padrão **Windows x64 (`.msi`)** na página de [Releases](https://github.com/gllhRm/Graphium/releases) (`Graphium-1.2.1-x64.msi`). A instalação configura o aplicativo diretamente no sistema (Menu Iniciar, Área de Trabalho e associação de arquivos `.graphium`), executando de forma nativa sem depender de terminal aberto.
 
 ## Compilar e executar
 

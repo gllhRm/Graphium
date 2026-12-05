@@ -157,7 +157,6 @@ std::vector<double> axis_ticks(double lower, double upper, bool round_values, st
         ticks.push_back(lower);
         return ticks;
     }
-    const double safe_span = finite(span) ? span : half_span;
     if (interval && finite(*interval) && *interval > 0. &&
         (finite(span) ? span / *interval <= 50. : half_span / *interval <= 25.)) {
         for (int i = 0; i <= 50; ++i) {
@@ -754,7 +753,7 @@ std::vector<Series> series(const Project& project, const Table& t, const Graph& 
             const double fc = cell_number(t, r, fc_col);
             const double pv = cell_number(t, r, p_col);
             if (!finite(fc) || !finite(pv)) continue;
-            if (pv <= 0. || pv > 1.) all_p_scale = false;
+            if (pv < 0. || pv > 1.) all_p_scale = false;
             std::wstring lbl = label_col ? t.at(r, *label_col).text : L"";
             raw.push_back({fc, pv, std::move(lbl)});
         }

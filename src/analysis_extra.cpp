@@ -942,12 +942,12 @@ AnalysisResult run_diagnostic_test(const Table& table, const std::vector<std::si
     const double lr_neg = spec > 0. ? (1. - sens) / spec : nan;
     double lrp_lo = nan, lrp_hi = nan, lrn_lo = nan, lrn_hi = nan;
     if (tp > 0. && fp > 0. && (tp + fn) > 0. && (tn + fp) > 0.) {
-        const double se = std::sqrt(1. / tp - 1. / (tp + fn) + 1. / fp - 1. / (tn + fp));
+        const double se = std::sqrt(std::max(0., 1. / tp - 1. / (tp + fn) + 1. / fp - 1. / (tn + fp)));
         lrp_lo = lr_pos * std::exp(-z_975 * se);
         lrp_hi = lr_pos * std::exp(z_975 * se);
     }
     if (fn > 0. && tn > 0. && (tp + fn) > 0. && (tn + fp) > 0.) {
-        const double se = std::sqrt(1. / fn - 1. / (tp + fn) + 1. / tn - 1. / (tn + fp));
+        const double se = std::sqrt(std::max(0., 1. / fn - 1. / (tp + fn) + 1. / tn - 1. / (tn + fp)));
         lrn_lo = lr_neg * std::exp(-z_975 * se);
         lrn_hi = lr_neg * std::exp(z_975 * se);
     }
