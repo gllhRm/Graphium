@@ -75,6 +75,43 @@ void outline(HDC dc, RECT bounds, COLORREF color) {
     SetDCBrushColor(dc, previous);
 }
 
+void fill_rounded(HDC dc, RECT bounds, COLORREF bg_color, COLORREF border_color, int radius = 6) {
+    fill(dc, bounds, paper);
+    const auto w = static_cast<float>(bounds.right - bounds.left - 1);
+    const auto h = static_cast<float>(bounds.bottom - bounds.top - 1);
+    if (w < 4.f || h < 4.f) {
+        fill(dc, bounds, bg_color);
+        outline(dc, bounds, border_color);
+        return;
+    }
+    const auto d = static_cast<float>(radius * 2);
+    const auto x = static_cast<float>(bounds.left);
+    const auto y = static_cast<float>(bounds.top);
+    Gdiplus::Graphics graphics(dc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::GraphicsPath path;
+    path.AddArc(x, y, d, d, 180.f, 90.f);
+    path.AddArc(x + w - d, y, d, d, 270.f, 90.f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.f, 90.f);
+    path.AddArc(x, y + h - d, d, d, 90.f, 90.f);
+    path.CloseFigure();
+    Gdiplus::SolidBrush brush(Gdiplus::Color(255, GetRValue(bg_color), GetGValue(bg_color), GetBValue(bg_color)));
+    Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(border_color), GetGValue(border_color), GetBValue(border_color)), 1.f);
+    graphics.FillPath(&brush, &path);
+    graphics.DrawPath(&pen, &path);
+}
+
+void enable_rounded_window(HWND hwnd) {
+    if (const auto dwm = LoadLibraryW(L"dwmapi.dll")) {
+        using Fn = HRESULT(WINAPI*)(HWND, DWORD, const void*, DWORD);
+        if (const auto set_attr = reinterpret_cast<Fn>(GetProcAddress(dwm, "DwmSetWindowAttribute"))) {
+            const DWORD pref = 2; // DWMWCP_ROUND
+            set_attr(hwnd, 33, &pref, sizeof(pref)); // DWMWA_WINDOW_CORNER_PREFERENCE
+        }
+        FreeLibrary(dwm);
+    }
+}
+
 void draw_label(HDC dc, RECT bounds, std::wstring_view label, HFONT font, COLORREF color, unsigned format) {
     const auto previous_font = SelectObject(dc, font);
     const auto previous_color = SetTextColor(dc, color);
@@ -90,8 +127,8 @@ void draw_action(const DRAWITEMSTRUCT& item, HFONT font, bool primary) {
     auto bounds = item.rcItem;
     const bool enabled = !(item.itemState & ODS_DISABLED);
     const bool pressed = item.itemState & ODS_SELECTED;
-    fill(item.hDC, bounds, !enabled ? rail : primary ? accent : pressed ? active_fill : paper);
-    outline(item.hDC, bounds, enabled && (primary || pressed) ? accent : rule);
+    fill_rounded(item.hDC, bounds, !enabled ? rail : primary ? accent : pressed ? active_fill : paper,
+                 enabled && (primary || pressed) ? accent : rule, 6);
     draw_label(item.hDC, bounds, read_window_text(item.hwndItem), font,
                enabled && primary ? paper : enabled ? ink : muted, DT_CENTER);
     if (item.itemState & ODS_FOCUS) {
@@ -954,8 +991,10 @@ void App::draw_control(const DRAWITEMSTRUCT& item) const {
         if (item.itemID >= project.tables.size()) return;
         const bool selected = item.itemState & ODS_SELECTED;
         if (selected) {
-            fill(item.hDC, bounds, active_fill);
-            fill(item.hDC, {bounds.left, bounds.top, bounds.left + 3, bounds.bottom}, accent);
+            auto pill = bounds;
+            InflateRect(&pill, -2, -2);
+            fill_rounded(item.hDC, pill, active_fill, active_fill, 6);
+            fill(item.hDC, {pill.left, pill.top + 4, pill.left + 3, pill.bottom - 4}, accent);
         }
         auto label = bounds;
         label.left += 11;
@@ -2139,6 +2178,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
         auto* app = static_cast<App*>(data);
         app->hwnd = hwnd;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+        enable_rounded_window(hwnd);
     }
     auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!app) return DefWindowProcW(hwnd, event, w, l);
@@ -2249,13 +2289,21 @@ void register_class(HINSTANCE instance, WNDPROC wndproc, const wchar_t* name, HB
     cls.lpfnWndProc = wndproc;
     cls.hInstance = instance;
     cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    cls.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    const auto app_icon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+    cls.hIcon = app_icon ? app_icon : LoadIconW(nullptr, IDI_APPLICATION);
+    cls.hIconSm = cls.hIcon;
     cls.hbrBackground = color;
     cls.lpszClassName = name;
     if (!RegisterClassExW(&cls)) throw std::runtime_error("Não foi possível registrar a janela.");
 }
 
 int start(HINSTANCE instance, int show, const wchar_t* cli) {
+    if (const auto user32 = GetModuleHandleW(L"user32.dll")) {
+        using DpiFn = BOOL(WINAPI*)(HANDLE);
+        if (const auto set_dpi = reinterpret_cast<DpiFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"))) {
+            set_dpi(reinterpret_cast<HANDLE>(-4)); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        }
+    }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     std::vector<std::wstring> arguments;
     if (cli && *cli) {
@@ -2266,6 +2314,11 @@ int start(HINSTANCE instance, int show, const wchar_t* cli) {
         }
     }
     if (!arguments.empty() && arguments[0] == L"--script") {
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            std::FILE* dummy = nullptr;
+            freopen_s(&dummy, "CONOUT$", "w", stdout);
+            freopen_s(&dummy, "CONOUT$", "w", stderr);
+        }
         int status = 0;
         Gdiplus::GdiplusStartupInput graphics;
         ULONG_PTR graphics_token = 0;

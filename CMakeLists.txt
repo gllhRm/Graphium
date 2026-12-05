@@ -11,13 +11,13 @@ target_include_directories(graphium_core PUBLIC src)
 target_compile_definitions(graphium_core PUBLIC UNICODE _UNICODE)
 target_link_libraries(graphium_core PUBLIC ole32 xmllite shlwapi gdiplus gdi32 uuid)
 
-add_executable(Graphium WIN32 src/app.cpp)
+add_executable(Graphium WIN32 src/app.cpp assets/graphium.rc)
 target_link_libraries(Graphium PRIVATE graphium_core comctl32 comdlg32 shell32)
 
 if(MSVC)
     target_compile_options(graphium_core PUBLIC /utf-8)
 elseif(MINGW)
-    target_link_options(Graphium PRIVATE -municode)
+    target_link_options(Graphium PRIVATE -municode -Wl,--subsystem,windows)
 endif()
 
 include(CTest)

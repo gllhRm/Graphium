@@ -21,12 +21,16 @@
 - **Gráficos e painéis:** dispersão, linhas, barras, histogramas, diagramas de caixa, violino, mapa de calor, setores, sobrevivência, ROC e Bland–Altman, com escalas lineares/logarítmicas, paletas científicas (incluindo *Okabe–Ito* acessível para daltonismo), linhas de grade, painéis multi-gráficos e exportação em **PNG**, **SVG**, **JPEG**, **BMP** e **TIFF**.
 - **Interoperabilidade e automação:** projetos `.graphium`, importação/exportação em **CSV**, **TSV** e XML científico (`.pzfx`), além de execução em lote e simulações de Monte Carlo por linha de comando (`--script`).
 
+## Instalação
+
+Baixe o instalador padrão **Windows x64 (`.msi`)** na página de [Releases](https://github.com/gllhRm/Graphium/releases) (`Graphium-1.1.0-x64.msi`). A instalação configura o aplicativo diretamente no sistema (Menu Iniciar, Área de Trabalho e associação de arquivos `.graphium`), executando de forma nativa sem depender de terminal aberto.
+
 ## Compilar e executar
 
 ### Zig 0.15.2 (Windows)
 
 ```powershell
-.\build.ps1 -Test
+.\build.ps1 -Test -Msi
 .\dist\Graphium.exe
 ```
 
