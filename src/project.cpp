@@ -29,7 +29,7 @@ constexpr std::string_view legacy_magic = "GRAPHM01", linked_magic = "GRAPHM02",
                            comparisons_magic = "GRAPHM09", frequency_magic = "GRAPHM10",
                            violin_magic = "GRAPHM11", fit_magic = "GRAPHM12",
                            range_magic = "GRAPHM13", intervals_magic = "GRAPHM14",
-                           bands_magic = "GRAPHM15", magic = "GRAPHM16";
+                           bands_magic = "GRAPHM15", v16_magic = "GRAPHM16", magic = "GRAPHM17";
 
 std::string bytes(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
@@ -127,13 +127,22 @@ void validate(const Project& project) {
             if (!ids.contains(table.transform->source)) throw std::runtime_error("Uma transformação não tem origem válida.");
         }
         keep_id(table.id);
-        if (table.columns.empty()) throw std::runtime_error("O projeto contém uma tabela sem colunas.");
+        if (table.columns.empty() || table.columns.size() > max_columns) {
+            throw std::runtime_error("O projeto contém uma tabela com número inválido de colunas.");
+        }
+        if (table.rows.size() > max_rows ||
+            (!table.rows.empty() && table.rows.size() > max_rows / table.columns.size())) {
+            throw std::runtime_error("O projeto contém uma tabela com dimensões inválidas.");
+        }
         for (const auto& row : table.rows) {
             if (row.size() != table.columns.size()) throw std::runtime_error("Largura de tabela inválida.");
         }
     }
     for (const auto& item : project.analyses) {
         keep_id(item.id);
+        if (item.method > static_cast<std::uint32_t>(Method::linear_quadratic_survival)) {
+            throw std::runtime_error("Método de análise inválido.");
+        }
         if ((static_cast<Method>(item.method) == Method::custom_curve) != item.equation.has_value()) {
             throw std::runtime_error("A análise e a configuração da equação não correspondem.");
         }
@@ -144,7 +153,7 @@ void validate(const Project& project) {
         if (item.comparisons) {
             const auto& options = *item.comparisons;
             if (!supports_multiple_comparisons(static_cast<Method>(item.method)) ||
-                options.test > ComparisonTest::dunnett_t3 || options.scope > ComparisonScope::cells ||
+                options.test > ComparisonTest::newman_keuls || options.scope > ComparisonScope::cells ||
                 options.pairs > ComparisonPairs::selected || !(options.alpha > 0. && options.alpha < 1.) ||
                 options.control >= max_rows || options.selected.size() > 40) {
                 throw std::runtime_error("Opções de comparações múltiplas inválidas.");
@@ -179,8 +188,15 @@ void validate(const Project& project) {
     }
     for (const auto& graph : project.graphs) {
         keep_id(graph.id);
+        if (graph.kind > PlotKind::horizontal_bars) throw std::runtime_error("Tipo de gráfico inválido.");
         if (graph.palette > ColorScheme::pastel) throw std::runtime_error("Paleta de cores inválida.");
         if (graph.band > CurveBand::prediction) throw std::runtime_error("Faixa de regressão inválida.");
+        if (graph.preset > GraphPresetKind::presentation_contrast ||
+            !std::isfinite(graph.stroke_width) || graph.stroke_width < 0.5f || graph.stroke_width > 6.f ||
+            !std::isfinite(graph.marker_radius) || graph.marker_radius < 1.f || graph.marker_radius > 12.f ||
+            graph.title_size < 10 || graph.title_size > 36) {
+            throw std::runtime_error("Estilo de gráfico inválido.");
+        }
         if ((graph.x_range && !valid_axis_range(*graph.x_range, graph.log_x)) ||
             (graph.y_range && !valid_axis_range(*graph.y_range, graph.log_y))) {
             throw std::runtime_error("Limites de eixo inválidos.");
@@ -397,20 +413,23 @@ std::wstring plot_kind_label(PlotKind kind) {
     static constexpr std::array labels{L"Dispersão XY", L"Linhas XY", L"Pontos por coluna", L"Médias e erro",
         L"Barras agrupadas", L"Barras empilhadas", L"Mapa de calor", L"Histograma", L"Kaplan–Meier", L"Composição",
         L"Curva ROC", L"Concordância Bland–Altman", L"Diagrama de caixa", L"Distribuição de valores de p",
-        L"Diagrama de violino"};
+        L"Diagrama de violino",
+        L"Antes e depois", L"Barras com pontos", L"Gráfico de área", L"Gráfico de rosca",
+        L"Gráfico de floresta", L"Gráfico de vulcão", L"Gráfico Q–Q normal",
+        L"Pontos agrupados", L"Barras horizontais"};
     return labels.at(static_cast<std::size_t>(kind));
 }
 
 std::vector<PlotKind> compatible_plots(TableKind kind) {
     using P = PlotKind;
     switch (kind) {
-    case TableKind::xy: return {P::scatter, P::line, P::histogram, P::violin};
+    case TableKind::xy: return {P::scatter, P::line, P::area_plot, P::volcano, P::histogram, P::violin};
     case TableKind::survival: return {P::survival};
-    case TableKind::parts: return {P::pie, P::stacked};
+    case TableKind::parts: return {P::pie, P::donut, P::stacked, P::horizontal_bars};
     case TableKind::contingency: return {P::stacked, P::grouped, P::heatmap};
-    case TableKind::grouped: return {P::grouped, P::heatmap, P::stacked, P::boxplot, P::histogram, P::violin};
+    case TableKind::grouped: return {P::grouped, P::grouped_dots, P::before_after, P::forest, P::heatmap, P::stacked, P::boxplot, P::histogram, P::violin};
     case TableKind::nested: return {P::dots, P::heatmap};
-    default: return {P::dots, P::bars, P::histogram, P::heatmap, P::roc, P::bland_altman, P::boxplot, P::p_distribution, P::violin};
+    default: return {P::dots, P::bars, P::bars_dots, P::before_after, P::horizontal_bars, P::forest, P::volcano, P::qq_plot, P::histogram, P::heatmap, P::roc, P::bland_altman, P::boxplot, P::p_distribution, P::violin};
     }
 }
 
@@ -450,6 +469,9 @@ Table new_table(std::wstring name, TableKind kind) {
 
 std::wstring wide(std::string_view text) {
     if (text.empty()) return {};
+    if (text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error("Texto UTF-8 inválido.");
+    }
     const auto size = static_cast<int>(text.size());
     const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), size, nullptr, 0);
     if (!length) throw std::runtime_error("Texto UTF-8 inválido.");
@@ -460,11 +482,19 @@ std::wstring wide(std::string_view text) {
 
 std::string utf8(std::wstring_view text) {
     if (text.empty()) return {};
+    if (text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error("Texto Unicode inválido.");
+    }
     const auto size = static_cast<int>(text.size());
-    const auto length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), size, nullptr, 0, nullptr, nullptr);
+    DWORD flags = WC_ERR_INVALID_CHARS;
+    auto length = WideCharToMultiByte(CP_UTF8, flags, text.data(), size, nullptr, 0, nullptr, nullptr);
+    if (!length) {
+        flags = 0;
+        length = WideCharToMultiByte(CP_UTF8, flags, text.data(), size, nullptr, 0, nullptr, nullptr);
+    }
     if (!length) throw std::runtime_error("Texto Unicode inválido.");
     std::string result(length, '\0');
-    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), size, result.data(), length, nullptr, nullptr);
+    WideCharToMultiByte(CP_UTF8, flags, text.data(), size, result.data(), length, nullptr, nullptr);
     return result;
 }
 
@@ -784,6 +814,10 @@ void save_project(const std::filesystem::path& path, const Project& project) {
         out.integer(static_cast<std::uint32_t>(graph.band));
         out.integer(static_cast<std::uint32_t>(graph.palette));
         out.integer(graph.grid);
+        out.integer(static_cast<std::uint32_t>(graph.preset));
+        out.text(number_text(graph.stroke_width, 9));
+        out.text(number_text(graph.marker_radius, 9));
+        out.integer(static_cast<std::uint32_t>(graph.title_size));
     }
     out.integer(static_cast<std::uint32_t>(project.layouts.size()));
     for (const auto& layout : project.layouts) {
@@ -799,7 +833,8 @@ void save_project(const std::filesystem::path& path, const Project& project) {
 
 Project load_project(const std::filesystem::path& path) {
     const auto source = bytes(path);
-    const bool graph_style = source.starts_with(magic);
+    const bool v17 = source.starts_with(magic);
+    const bool graph_style = v17 || source.starts_with(v16_magic);
     const bool curve_bands = graph_style || source.starts_with(bands_magic);
     const bool axis_intervals = curve_bands || source.starts_with(intervals_magic);
     const bool axis_ranges = axis_intervals || source.starts_with(range_magic);
@@ -827,7 +862,9 @@ Project load_project(const std::filesystem::path& path) {
         table.notes = in.text();
         if (linked_tables && in.count(1)) {
             const auto source_id = in.integer();
-            const auto latest_transform = simulation_seed ? TransformOperation::gaussian_noise : TransformOperation::z_score;
+            const auto latest_transform = v17 ? TransformOperation::cumulative_sum
+                                              : simulation_seed ? TransformOperation::gaussian_noise
+                                                                : TransformOperation::z_score;
             const auto operation = static_cast<TransformOperation>(in.count(static_cast<std::uint32_t>(latest_transform)));
             const auto target = static_cast<TransformTarget>(in.count(static_cast<std::uint32_t>(TransformTarget::both)));
             const auto parameter = number(in.text());
@@ -842,7 +879,9 @@ Project load_project(const std::filesystem::path& path) {
         }
         if (table.columns.empty()) throw std::runtime_error("Tabela sem colunas.");
         const auto count = in.count(max_rows);
-        if (count > in.buffer.size() / 8 / table.columns.size()) throw std::runtime_error("Dados truncados.");
+        if (count > max_rows / table.columns.size() || count > in.buffer.size() / 8 / table.columns.size()) {
+            throw std::runtime_error("Dados truncados.");
+        }
         for (auto remaining = count; remaining; --remaining) {
             auto& row = table.rows.emplace_back();
             for (std::size_t i = 0; i < table.columns.size(); ++i) {
@@ -857,6 +896,9 @@ Project load_project(const std::filesystem::path& path) {
         item.table = in.integer();
         item.title = in.text();
         item.method = in.integer();
+        if (item.method > static_cast<std::uint32_t>(Method::linear_quadratic_survival)) {
+            throw std::runtime_error("Método de análise inválido.");
+        }
         for (auto count = in.count(max_columns); count; --count) item.columns.push_back(in.integer());
         const auto parameter = number(in.text());
         if (!parameter) throw std::runtime_error("Parâmetro inválido.");
@@ -895,7 +937,8 @@ Project load_project(const std::filesystem::path& path) {
         }
         if (comparisons && in.count(1)) {
             auto& options = item.comparisons.emplace();
-            options.test = static_cast<ComparisonTest>(in.count(static_cast<std::uint32_t>(ComparisonTest::dunnett_t3)));
+            const auto latest_comparison = v17 ? ComparisonTest::newman_keuls : ComparisonTest::dunnett_t3;
+            options.test = static_cast<ComparisonTest>(in.count(static_cast<std::uint32_t>(latest_comparison)));
             options.scope = static_cast<ComparisonScope>(in.count(static_cast<std::uint32_t>(ComparisonScope::cells)));
             options.pairs = static_cast<ComparisonPairs>(in.count(static_cast<std::uint32_t>(ComparisonPairs::selected)));
             const auto alpha = number(in.text());
@@ -929,7 +972,7 @@ Project load_project(const std::filesystem::path& path) {
         graph.id = in.integer();
         graph.table = in.integer();
         graph.title = in.text();
-        const auto latest_kind = violins ? PlotKind::violin :
+        const auto latest_kind = v17 ? PlotKind::horizontal_bars : violins ? PlotKind::violin :
             comparisons ? PlotKind::p_distribution : boxplots ? PlotKind::boxplot : PlotKind::bland_altman;
         graph.kind = static_cast<PlotKind>(in.count(static_cast<std::uint32_t>(latest_kind)));
         graph.xlabel = in.text();
@@ -964,6 +1007,15 @@ Project load_project(const std::filesystem::path& path) {
         if (graph_style) {
             graph.palette = static_cast<ColorScheme>(in.count(static_cast<std::uint32_t>(ColorScheme::pastel)));
             graph.grid = in.count(1) != 0;
+        }
+        if (v17) {
+            graph.preset = static_cast<GraphPresetKind>(in.count(static_cast<std::uint32_t>(GraphPresetKind::presentation_contrast)));
+            const auto stroke = number(in.text());
+            const auto radius = number(in.text());
+            if (!stroke || !radius) throw std::runtime_error("Estilo de gráfico inválido.");
+            graph.stroke_width = static_cast<float>(*stroke);
+            graph.marker_radius = static_cast<float>(*radius);
+            graph.title_size = static_cast<int>(in.count(36));
         }
     }
     for (auto n = in.count(100'000); n; --n) {

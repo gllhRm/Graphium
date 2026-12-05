@@ -42,6 +42,7 @@ constexpr auto undefined = std::numeric_limits<double>::quiet_NaN();
 
 template<class Function>
 double solve_implicit(const Function& residual, double seed) {
+    if (!std::isfinite(seed)) return undefined;
     const auto solved = [&](double y, double f) {
         const auto scale = std::max(1., std::abs(y));
         if (!std::isfinite(f) || std::abs(f) > 2e-12 * scale) return false;
@@ -139,6 +140,7 @@ bool integrate_to(const Function& f, double target, double& x, double& y, double
         --remaining;
         const auto distance = target - x;
         if (!std::isfinite(distance)) return false;
+        if (step < 1e-15 * std::max(1., std::abs(distance))) return false;
         const auto magnitude = std::min(step, std::abs(distance));
         const auto h = std::copysign(magnitude, distance);
         const auto end = magnitude == std::abs(distance) ? target : x + h;

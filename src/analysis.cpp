@@ -1,4 +1,5 @@
 #include "analysis.hpp"
+#include "analysis_extra.hpp"
 #include "equation.hpp"
 #include "frequency.hpp"
 
@@ -208,6 +209,13 @@ double median_sorted(const std::vector<double>& sorted) {
     if (sorted.empty()) return nan;
     const auto middle = sorted.size() / 2;
     return sorted.size() % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+double percentile_sorted(const std::vector<double>& sorted, double fraction) {
+    if (sorted.empty()) return nan;
+    const auto index = std::clamp(fraction * (sorted.size() + 1.) - 1., 0., sorted.size() - 1.);
+    const auto lower = static_cast<std::size_t>(index);
+    return std::lerp(sorted[lower], sorted[std::min(lower + 1, sorted.size() - 1)], index - lower);
 }
 
 std::vector<Point> pairs(const Table& t, std::size_t a, std::size_t b) {
@@ -933,6 +941,40 @@ void adjust_comparisons(ComparisonFamily& family, const ComparisonOptions& optio
             control_fractions.push_back(total ? entry.first->variance / total : .5);
         }
     }
+    if (test == T::newman_keuls) {
+        const auto& levels = family.front().block->levels;
+        const auto k = levels.size();
+        std::vector<const ComparisonLevel*> order;
+        order.reserve(k);
+        for (const auto& lvl : levels) order.push_back(&lvl);
+        std::sort(order.begin(), order.end(), [](const auto* a, const auto* b) {
+            return a->mean != b->mean ? a->mean < b->mean : a < b;
+        });
+        std::map<const ComparisonLevel*, std::size_t> pos;
+        for (std::size_t i = 0; i < k; ++i) pos.emplace(order[i], i);
+
+        std::vector<std::vector<double>> snk(k, std::vector<double>(k, 0.));
+        std::vector<std::vector<ComparisonEntry*>> entries(k, std::vector<ComparisonEntry*>(k, nullptr));
+        for (auto* entry : ranked) {
+            const auto a = pos.at(entry->first), b = pos.at(entry->second);
+            const auto lo = std::min(a, b), hi = std::max(a, b);
+            const auto span = hi - lo + 1;
+            snk[lo][hi] = tukey_probability(entry->t, entry->df, span);
+            entries[lo][hi] = entry;
+        }
+        std::vector<std::vector<double>> adjusted(k, std::vector<double>(k, 0.));
+        for (std::size_t span = k; span >= 2; --span) {
+            for (std::size_t lo = 0; lo + span <= k; ++lo) {
+                const auto hi = lo + span - 1;
+                double p = snk[lo][hi];
+                if (lo > 0) p = std::max(p, adjusted[lo - 1][hi]);
+                if (hi + 1 < k) p = std::max(p, adjusted[lo][hi + 1]);
+                adjusted[lo][hi] = p;
+                if (entries[lo][hi]) entries[lo][hi]->adjusted = p;
+            }
+        }
+        return;
+    }
     if (test == T::tukey || test == T::dunnett || test == T::games_howell || test == T::dunnett_t3) {
         const auto tail = [&](double statistic, double df) {
             if (test == T::dunnett) return dunnett_probability(statistic, df, control_fractions);
@@ -967,13 +1009,13 @@ ComparisonResult compare_means(const std::vector<ComparisonBlock>& blocks, const
     require(options.alpha > 0. && options.alpha < 1., "Informe um nível de significância maior que zero e menor que um.");
     require(options.test != T::dunn && options.test != T::dunn_unadjusted, "O teste de Dunn compara postos, não médias.");
     require(options.test != T::dunnett || options.pairs == P::control, "O teste de Dunnett compara cada média com o controle.");
-    const bool range_test = options.test == T::tukey || options.test == T::games_howell;
+    const bool range_test = options.test == T::tukey || options.test == T::games_howell || options.test == T::newman_keuls;
     require(!range_test || options.pairs == P::all, "O teste de amplitude compara todas as médias entre si.");
     require(options.test != T::dunnett_t3 || options.pairs == P::all, "O teste Dunnett T3 compara todas as médias entre si.");
     require(!(range_test || options.test == T::dunnett || options.test == T::dunnett_t3) || options.separate || blocks.size() == 1,
             "Use famílias separadas para comparar as médias em cada linha ou grupo com este teste.");
     require(common_df ? options.test != T::games_howell && options.test != T::tamhane_t2 && options.test != T::dunnett_t3 :
-                options.test != T::tukey && options.test != T::dunnett,
+                options.test != T::tukey && options.test != T::dunnett && options.test != T::newman_keuls,
             "Selecione um teste de comparações compatível com a hipótese sobre as variâncias.");
     std::vector<ComparisonFamily> families(options.separate ? blocks.size() : 1);
     for (std::size_t i = 0; i < blocks.size(); ++i) {
@@ -992,7 +1034,7 @@ ComparisonResult compare_means(const std::vector<ComparisonBlock>& blocks, const
         }
     }
     const auto fdr = controls_fdr(options.test);
-    const bool has_intervals = options.test != T::holm_sidak && !fdr;
+    const bool has_intervals = options.test != T::holm_sidak && options.test != T::newman_keuls && !fdr;
     ComparisonResult result{{L"Família", L"Grupo A", L"Grupo B", L"Diferença A − B",
         L"EP", L"t", L"gl", L"p bruto", fdr ? L"q" : L"p ajustado", fdr ? L"Descoberta" : L"Significativo"}, {},
         comparison_test_label(options.test) + L" · " + ntext(families.size()) + L" família(s) · " +
@@ -1031,7 +1073,8 @@ ComparisonResult repeated_one_way_comparisons(const Table& table, const std::vec
     require(options.alpha > 0. && options.alpha < 1., "Informe um nível de significância maior que zero e menor que um.");
     require(options.test != T::dunn && options.test != T::dunn_unadjusted, "O teste de Dunn compara postos, não médias.");
     require(options.test != T::dunnett || options.pairs == P::control, "O teste de Dunnett compara cada média com o controle.");
-    require(options.test != T::tukey || options.pairs == P::all, "O teste de Tukey compara todas as médias entre si.");
+    require((options.test != T::tukey && options.test != T::newman_keuls) || options.pairs == P::all,
+            "O teste de amplitude compara todas as médias entre si.");
     require(options.test != T::games_howell && options.test != T::tamhane_t2 && options.test != T::dunnett_t3,
             "Selecione um teste de comparações compatível com medidas repetidas.");
     std::vector<ComparisonBlock> blocks{{L"Medidas", {}}};
@@ -1058,7 +1101,7 @@ ComparisonResult repeated_one_way_comparisons(const Table& table, const std::vec
         family.push_back({&blocks.front(), &levels[a], &levels[b], df, error, statistic, p_student(statistic, df)});
     }
     const auto fdr = controls_fdr(options.test);
-    const bool has_intervals = options.test != T::holm_sidak && !fdr;
+    const bool has_intervals = options.test != T::holm_sidak && options.test != T::newman_keuls && !fdr;
     ComparisonResult result{{L"Família", L"Condição A", L"Condição B", L"Diferença A − B",
         L"EP", L"t", L"gl", L"p bruto", fdr ? L"q" : L"p ajustado", fdr ? L"Descoberta" : L"Significativo"}, {},
         comparison_test_label(options.test) + L" · 1 família · " + (fdr ? L"FDR " : L"α ") + num(options.alpha)};
@@ -1320,7 +1363,7 @@ MixedFit mixed_profile(const std::vector<std::vector<SubjectMeasures>>& groups, 
             }
         }
     }
-    fit.error_variance = squared_error / residual_count;
+    fit.error_variance = std::max(1e-300, squared_error / residual_count);
     fit.subject_variance = ratio * fit.error_variance;
     fit.criterion = log_determinant + residual_count * std::log(fit.error_variance);
     return fit;
@@ -2789,7 +2832,7 @@ struct Prediction {
     std::array<double, max_builtin_fit_parameters> derivatives;
 };
 
-enum class ParameterScale { identity, positive, geometric_deviation, base_ten };
+enum class ParameterScale { identity, positive, geometric_deviation, base_ten, fraction };
 
 bool is_dose_response(Method method) {
     return method == Method::dose_response || method == Method::log_dose_response;
@@ -2808,18 +2851,52 @@ bool is_double_peak(Method method) {
     return method == Method::two_gaussians || method == Method::two_lorentzians;
 }
 
+bool is_steep_dose_model(Method method) {
+    return is_dose_response(method) || method == Method::dose_response_5p ||
+           method == Method::bell_shaped_dose_response || method == Method::biphasic_dose_response;
+}
+
+std::vector<std::pair<std::size_t, std::wstring>> ec50_parameter_indices(Method method) {
+    using M = Method;
+    if (method == M::dose_response || method == M::log_dose_response ||
+        method == M::log_dose_response_3p || method == M::dose_response_5p) {
+        return {{2, L"EC50"}};
+    }
+    if (method == M::one_site_competition) return {{2, L"IC50"}};
+    if (method == M::bell_shaped_dose_response || method == M::biphasic_dose_response) {
+        return {{3, L"EC50_1"}, {4, L"EC50_2"}};
+    }
+    if (method == M::two_site_competition) return {{3, L"IC50Hi"}, {4, L"IC50Lo"}};
+    return {};
+}
+
 ParameterScale parameter_scale(Method method, std::size_t index) {
-    if (method == Method::lognormal && index == 2) return ParameterScale::geometric_deviation;
+    using M = Method;
+    if (method == M::lognormal && index == 2) return ParameterScale::geometric_deviation;
+    if ((method == M::biphasic_dose_response || method == M::two_site_competition) && index == 2) {
+        return ParameterScale::fraction;
+    }
     if ((is_dose_response(method) && index == 3) ||
-        ((method == Method::exponential_decay || method == Method::exponential_association ||
-          method == Method::logistic_growth || method == Method::gompertz_growth) && index == 2) ||
-        ((method == Method::exponential_growth || method == Method::michaelis_menten ||
-          method == Method::one_site_binding || method == Method::lognormal) && index == 1) ||
-        (method == Method::sine_wave && index <= 1) ||
-        ((method == Method::logistic_growth || method == Method::gompertz_growth) && index == 0) ||
-        (method == Method::gompertz_growth && index == 1) ||
+        ((method == M::exponential_decay || method == M::exponential_association ||
+          method == M::logistic_growth || method == M::gompertz_growth) && index == 2) ||
+        ((method == M::exponential_growth || method == M::michaelis_menten ||
+          method == M::one_site_binding || method == M::lognormal) && index == 1) ||
+        (method == M::sine_wave && index <= 1) ||
+        ((method == M::logistic_growth || method == M::gompertz_growth) && index == 0) ||
+        (method == M::gompertz_growth && index == 1) ||
         (is_cumulative_gaussian(method) && index >= 1) ||
-        (is_distribution_fit(method) && (index == 2 || (index == 5 && is_double_peak(method))))) {
+        (is_distribution_fit(method) && (index == 2 || (index == 5 && is_double_peak(method)))) ||
+        ((method == M::two_phase_decay || method == M::two_phase_association) && (index == 2 || index == 4)) ||
+        (method == M::plateau_then_decay && index == 2) ||
+        (method == M::dose_response_5p && (index == 3 || index == 4)) ||
+        ((method == M::bell_shaped_dose_response || method == M::biphasic_dose_response) && index == 5) ||
+        (method == M::one_site_total_ns && index == 1) ||
+        (method == M::two_site_specific && (index == 1 || index == 3)) ||
+        ((method == M::one_site_hill || method == M::allosteric_sigmoidal || method == M::substrate_inhibition) && (index == 1 || index == 2)) ||
+        method == M::competitive_inhibition ||
+        method == M::beta_growth ||
+        (method == M::damped_sine_wave && index <= 2) ||
+        (method == M::exponential_plateau && (index == 0 || index == 2))) {
         return ParameterScale::positive;
     }
     return ParameterScale::identity;
@@ -2828,17 +2905,23 @@ ParameterScale parameter_scale(Method method, std::size_t index) {
 double from_fit_scale(double x, ParameterScale scale) {
     if (scale == ParameterScale::geometric_deviation) return std::exp(std::exp(x));
     if (scale == ParameterScale::base_ten) return std::pow(10., x);
+    if (scale == ParameterScale::fraction) return x >= 0. ? 1. / (1. + std::exp(-x)) : std::exp(x) / (1. + std::exp(x));
     return scale == ParameterScale::positive ? std::exp(x) : x;
 }
 
 double scale_derivative(double x, ParameterScale scale) {
     if (scale == ParameterScale::geometric_deviation) return std::exp(x) * from_fit_scale(x, scale);
     if (scale == ParameterScale::base_ten) return std::log(10.) * from_fit_scale(x, scale);
+    if (scale == ParameterScale::fraction) {
+        const auto f = from_fit_scale(x, scale);
+        return f * (1. - f);
+    }
     return scale == ParameterScale::positive ? std::exp(x) : 1.;
 }
 
 double to_fit_scale(double x, ParameterScale scale) {
     if (scale == ParameterScale::geometric_deviation) return std::log(std::log(x));
+    if (scale == ParameterScale::fraction) return std::log(x / (1. - x));
     return scale == ParameterScale::positive ? std::log(x) : x;
 }
 
@@ -2937,6 +3020,165 @@ Prediction evaluate(Method method, double x, double anchor, const std::array<dou
         const auto fraction = x > 0 ? 1 / (1 + std::exp(p[1] - std::log(x))) : 0.;
         return {p[0] * fraction, {fraction, -p[0] * fraction * (1 - fraction), 0, 0}};
     }
+    if (method == Method::two_phase_decay) {
+        const auto a1 = std::exp(p[2]) * (x - anchor), d1 = std::exp(-a1);
+        const auto a2 = std::exp(p[4]) * (x - anchor), d2 = std::exp(-a2);
+        return {p[0] + p[1] * d1 + p[3] * d2,
+                {1., d1, std::isfinite(a1) ? -p[1] * d1 * a1 : 0., d2, std::isfinite(a2) ? -p[3] * d2 * a2 : 0., 0.}};
+    }
+    if (method == Method::two_phase_association) {
+        const auto a1 = std::exp(p[2]) * (x - anchor), d1 = std::exp(-a1), f1 = 1. - d1;
+        const auto a2 = std::exp(p[4]) * (x - anchor), d2 = std::exp(-a2), f2 = 1. - d2;
+        return {p[0] + p[1] * f1 + p[3] * f2,
+                {1., f1, std::isfinite(a1) ? p[1] * d1 * a1 : 0., f2, std::isfinite(a2) ? p[3] * d2 * a2 : 0., 0.}};
+    }
+    if (method == Method::plateau_then_decay) {
+        if (x <= p[3]) return {p[0], {1., 0., 0., 0., 0., 0.}};
+        const auto k = std::exp(p[2]);
+        const auto a = k * (x - p[3]), d = std::exp(-a);
+        return {p[1] + (p[0] - p[1]) * d,
+                {d, 1. - d, std::isfinite(a) ? -(p[0] - p[1]) * d * a : 0., (p[0] - p[1]) * k * d, 0., 0.}};
+    }
+    if (method == Method::log_dose_response_3p) {
+        const double steepness = std::numbers::ln10;
+        const auto z = (p[2] - x) * steepness;
+        const double exponent = std::exp(-std::abs(z)), den = 1. + exponent;
+        const auto fraction = z >= 0. ? exponent / den : 1. / den;
+        const auto grad = (p[0] - p[1]) * exponent / (den * den);
+        return {std::lerp(p[0], p[1], fraction), {1. - fraction, fraction, grad * steepness, 0., 0., 0.}};
+    }
+    if (method == Method::dose_response_5p) {
+        const double h = std::exp(p[3]), s = std::exp(p[4]);
+        const double l2_over_s = std::numbers::ln2 / s;
+        const double log_u = l2_over_s > 40. ? l2_over_s : std::log(std::expm1(l2_over_s));
+        const double inv_u_plus_1 = l2_over_s > 40. ? 1. : 1. + 1. / std::expm1(l2_over_s);
+        const double w = log_u + (p[2] - x) * h * std::numbers::ln10;
+        const double log1p_exp_w = w > 0. ? w + std::log1p(std::exp(-w)) : std::log1p(std::exp(w));
+        const double f = std::exp(-s * log1p_exp_w);
+        const double q = w >= 0. ? 1. / (1. + std::exp(-w)) : std::exp(w) / (1. + std::exp(w));
+        const double span = p[1] - p[0];
+        const double df_dw = -s * f * q;
+        return {p[0] + span * f,
+                {1. - f, f, span * df_dw * h * std::numbers::ln10,
+                 std::isfinite(w) ? span * df_dw * (p[2] - x) * h * std::numbers::ln10 : 0.,
+                 std::isfinite(log1p_exp_w) ? span * f * (-s * log1p_exp_w + q * std::numbers::ln2 * inv_u_plus_1) : 0., 0.}};
+    }
+    if (method == Method::bell_shaped_dose_response) {
+        const double steep = std::numbers::ln10 * std::exp(p[5]);
+        const double z1 = (x - p[3]) * steep, z2 = (p[4] - x) * steep;
+        const double e1 = std::exp(-std::abs(z1)), d1 = 1. + e1, f1 = z1 >= 0. ? e1 / d1 : 1. / d1;
+        const double e2 = std::exp(-std::abs(z2)), d2 = 1. + e2, f2 = z2 >= 0. ? e2 / d2 : 1. / d2;
+        const double g1 = -e1 / (d1 * d1), g2 = -e2 / (d2 * d2);
+        const double span1 = p[0] - p[1], span2 = p[2] - p[1];
+        const double dn = (std::isfinite(z1) ? span1 * g1 * z1 : 0.) + (std::isfinite(z2) ? span2 * g2 * z2 : 0.);
+        return {p[1] + span1 * f1 + span2 * f2,
+                {f1, 1. - f1 - f2, f2, -span1 * g1 * steep, span2 * g2 * steep, dn}};
+    }
+    if (method == Method::biphasic_dose_response) {
+        const double frac = from_fit_scale(p[2], ParameterScale::fraction);
+        const double steep = std::numbers::ln10 * std::exp(p[5]);
+        const double z1 = (p[3] - x) * steep, z2 = (p[4] - x) * steep;
+        const double e1 = std::exp(-std::abs(z1)), d1 = 1. + e1, f1 = z1 >= 0. ? e1 / d1 : 1. / d1;
+        const double e2 = std::exp(-std::abs(z2)), d2 = 1. + e2, f2 = z2 >= 0. ? e2 / d2 : 1. / d2;
+        const double g1 = -e1 / (d1 * d1), g2 = -e2 / (d2 * d2);
+        const double f = std::lerp(f2, f1, frac), span = p[1] - p[0];
+        const double dn = (std::isfinite(z1) ? frac * g1 * z1 : 0.) + (std::isfinite(z2) ? (1. - frac) * g2 * z2 : 0.);
+        return {p[0] + span * f,
+                {1. - f, f, span * (f1 - f2) * frac * (1. - frac),
+                 span * frac * g1 * steep, span * (1. - frac) * g2 * steep, span * dn}};
+    }
+    if (method == Method::one_site_total_ns) {
+        if (x < 0.) return {nan, {}};
+        const auto frac = x > 0. ? 1. / (1. + std::exp(p[1] - std::log(x))) : 0.;
+        return {p[0] * frac + p[2] * x + p[3], {frac, -p[0] * frac * (1. - frac), x, 1., 0., 0.}};
+    }
+    if (method == Method::two_site_specific) {
+        if (x < 0.) return {nan, {}};
+        const auto f1 = x > 0. ? 1. / (1. + std::exp(p[1] - std::log(x))) : 0.;
+        const auto f2 = x > 0. ? 1. / (1. + std::exp(p[3] - std::log(x))) : 0.;
+        return {p[0] * f1 + p[2] * f2,
+                {f1, -p[0] * f1 * (1. - f1), f2, -p[2] * f2 * (1. - f2), 0., 0.}};
+    }
+    if (method == Method::one_site_hill || method == Method::allosteric_sigmoidal) {
+        if (x < 0.) return {nan, {}};
+        if (x == 0.) return {0., {}};
+        const double h = std::exp(p[2]), z = h * (std::log(x) - p[1]);
+        const double frac = z >= 0. ? 1. / (1. + std::exp(-z)) : std::exp(z) / (1. + std::exp(z));
+        const double g = frac * (1. - frac);
+        return {p[0] * frac, {frac, -p[0] * g * h, std::isfinite(z) ? p[0] * g * z : 0., 0., 0., 0.}};
+    }
+    if (method == Method::one_site_competition) {
+        const double z = (x - p[2]) * std::numbers::ln10;
+        const double e = std::exp(-std::abs(z)), d = 1. + e, f = z >= 0. ? e / d : 1. / d;
+        const double span = p[1] - p[0];
+        return {p[0] + span * f, {1. - f, f, span * (e / (d * d)) * std::numbers::ln10, 0., 0., 0.}};
+    }
+    if (method == Method::two_site_competition) {
+        const double frac = from_fit_scale(p[2], ParameterScale::fraction);
+        const double z1 = (x - p[3]) * std::numbers::ln10, z2 = (x - p[4]) * std::numbers::ln10;
+        const double e1 = std::exp(-std::abs(z1)), d1 = 1. + e1, f1 = z1 >= 0. ? e1 / d1 : 1. / d1;
+        const double e2 = std::exp(-std::abs(z2)), d2 = 1. + e2, f2 = z2 >= 0. ? e2 / d2 : 1. / d2;
+        const double f = std::lerp(f2, f1, frac), span = p[1] - p[0];
+        return {p[0] + span * f,
+                {1. - f, f, span * (f1 - f2) * frac * (1. - frac),
+                 span * frac * (e1 / (d1 * d1)) * std::numbers::ln10,
+                 span * (1. - frac) * (e2 / (d2 * d2)) * std::numbers::ln10, 0.}};
+    }
+    if (method == Method::substrate_inhibition) {
+        if (x < 0.) return {nan, {}};
+        const double km = std::exp(p[1]), ki = std::exp(p[2]);
+        const double den = km + x * (1. + x / ki);
+        const double value = den > 0. ? p[0] * x / den : 0.;
+        return {value, {den > 0. ? x / den : 0., den > 0. ? -value * km / den : 0.,
+                        den > 0. ? value * (x * x / ki) / den : 0., 0., 0., 0.}};
+    }
+    if (method == Method::competitive_inhibition) {
+        if (x < 0.) return {nan, {}};
+        const double vmax = std::exp(p[0]), km = std::exp(p[1]), ki = std::exp(p[2]), inh = std::exp(p[3]);
+        const double app_km = km * (1. + inh / ki), den = app_km + x;
+        const double value = den > 0. ? vmax * x / den : 0.;
+        const double term = den > 0. ? value * (km * inh / ki) / den : 0.;
+        return {value, {value, den > 0. ? -value * app_km / den : 0., term, -term, 0., 0.}};
+    }
+    if (method == Method::line_through_origin) return {p[0] * x, {x, 0., 0., 0., 0., 0.}};
+    if (method == Method::segmental_linear) {
+        if (x <= p[2]) return {p[0] + p[1] * x, {1., x, 0., 0., 0., 0.}};
+        return {p[0] + p[1] * p[2] + p[3] * (x - p[2]), {1., p[2], p[1] - p[3], x - p[2], 0., 0.}};
+    }
+    if (method == Method::semilog_line) {
+        if (!(x > 0.)) return {nan, {}};
+        const double lx = std::log10(x);
+        return {p[0] + p[1] * lx, {1., lx, 0., 0., 0., 0.}};
+    }
+    if (method == Method::beta_growth) {
+        const double ym = std::exp(p[0]), te = std::exp(p[1]), tm = std::exp(p[2]);
+        if (!(te > tm && tm > 0. && x >= 0. && x <= te)) return {nan, {}};
+        if (x == 0.) return {0., {0., 0., 0., 0., 0., 0.}};
+        if (x == te) return {ym, {ym, 0., 0., 0., 0., 0.}};
+        const double d = te - tm, a = 1. + (te - x) / d, r = x / te, lr = std::log(r);
+        const double value = ym * a * std::exp((te / d) * lr);
+        const double dy_dte = value * ((x - tm) / (a * d * d) - (tm / (d * d)) * lr - 1. / d) * te;
+        const double dy_dtm = value * ((te - x) / (a * d * d) + (te / (d * d)) * lr) * tm;
+        return {value, {value, dy_dte, dy_dtm, 0., 0., 0.}};
+    }
+    if (method == Method::damped_sine_wave) {
+        const double amp = std::exp(p[0]), k = std::exp(p[1]), wl = std::exp(p[2]);
+        const double decay = std::exp(-k * x), ang = 2. * std::numbers::pi * x / wl + p[3];
+        const double s = std::sin(ang), c = std::cos(ang), value = amp * decay * s;
+        return {value, {value, std::isfinite(k * x) ? -value * k * x : 0.,
+                        -amp * decay * c * (2. * std::numbers::pi * x / wl), amp * decay * c, 0., 0.}};
+    }
+    if (method == Method::exponential_plateau) {
+        const double ym = std::exp(p[0]), k = std::exp(p[2]), age = k * (x - anchor), decay = std::exp(-age);
+        return {ym * (1. - decay) + p[1] * decay,
+                {ym * (1. - decay), decay, std::isfinite(age) ? (ym - p[1]) * decay * age : 0., 0., 0., 0.}};
+    }
+    if (method == Method::linear_quadratic_survival) {
+        const double arg = -(p[1] * x + p[2] * x * x);
+        if (arg > 700. || !std::isfinite(arg)) return {nan, {}};
+        const double e = std::exp(arg), value = p[0] * e;
+        return {value, {e, -value * x, -value * x * x, 0., 0., 0.}};
+    }
     if (method == Method::dose_response && x == 0) return {p[0], {1, 0, 0, 0}};
     const double scaled = method == Method::dose_response ? std::log10(x) : x;
     const double steepness = std::log(10.) * std::exp(p[3]);
@@ -3001,7 +3243,7 @@ std::array<double, 3> peak_initial(std::span<const CurveObservation> points, dou
             }
         }
     }
-    const auto width = crossings ? (half_width / crossings) / (lorentzian ? 1. : std::sqrt(2. * std::log(2.))) : fallback;
+    const auto width = std::max(1e-12, crossings ? (half_width / crossings) / (lorentzian ? 1. : std::sqrt(2. * std::log(2.))) : fallback);
     return {amplitude, center, std::log(width)};
 }
 
@@ -3073,10 +3315,10 @@ std::vector<double> initial_curve(Method method, const CurveSample& sample, doub
         const auto rate = std::max(1e-4, 2. / (last_x - first_x));
         return {std::log(ym), method == Method::gompertz_growth ? std::log(y0) : y0, std::log(rate)};
     }
-    if (method == Method::sine_wave) {
+    if (method == Method::sine_wave || method == Method::damped_sine_wave) {
         const auto [low, high] = std::minmax_element(points.begin(), points.end(), [](auto a, auto b) { return a.y < b.y; });
         const auto amp = std::max(1e-6, .5 * (high->y - low->y));
-        const auto mid = std::midpoint(low->y, high->y);
+        const auto mid = method == Method::damped_sine_wave ? 0. : std::midpoint(low->y, high->y);
         std::vector<double> crossings;
         for (std::size_t i = 1; i < points.size(); ++i) {
             if (points[i - 1].y <= mid && points[i].y > mid) {
@@ -3086,15 +3328,136 @@ std::vector<double> initial_curve(Method method, const CurveSample& sample, doub
         }
         const auto period = crossings.size() >= 2 ? (crossings.back() - crossings.front()) / (crossings.size() - 1) :
                             std::max(1e-6, last_x - first_x);
+        if (method == Method::damped_sine_wave) {
+            const auto k = std::max(1e-4, .5 / (last_x - first_x));
+            return {std::log(amp), std::log(k), std::log(std::max(1e-6, period)), 0.};
+        }
         return {std::log(amp), std::log(std::max(1e-6, period)), 0.};
     }
-    require(method == Method::log_dose_response || first_x >= 0, "O modelo exige valores X não negativos.");
-    if (method == Method::michaelis_menten || method == Method::one_site_binding) return {last, std::log(last_x / 2)};
+    const auto span_x = std::max(1e-12, last_x - first_x);
+    if (method == Method::two_phase_decay) {
+        const double k1 = 5. / span_x, k2 = .5 / span_x, delta = first - last;
+        const double s1 = .5 * delta * std::exp(std::min(12., k1 * (first_x - anchor)));
+        const double s2 = .5 * delta * std::exp(std::min(12., k2 * (first_x - anchor)));
+        return {last, s1, std::log(k1), s2, std::log(k2)};
+    }
+    if (method == Method::two_phase_association) {
+        const double k1 = 5. / span_x, k2 = .5 / span_x, delta = last - first;
+        return {first, .5 * delta, std::log(k1), .5 * delta, std::log(k2)};
+    }
+    if (method == Method::plateau_then_decay) {
+        double x0 = std::lerp(first_x, last_x, .25);
+        const double thresh = .05 * std::abs(last - first);
+        if (thresh > 0.) {
+            for (std::size_t i = 1; i < points.size(); ++i) {
+                if (std::abs(points[i].y - first) > thresh) {
+                    x0 = std::min(points[i - 1].x, std::lerp(first_x, last_x, .8));
+                    break;
+                }
+            }
+        }
+        const double k = std::max(1e-4, 2. / std::max(1e-12, last_x - x0));
+        return {first, last, std::log(k), x0};
+    }
+    if (method == Method::exponential_plateau) {
+        const auto high = std::max_element(points.begin(), points.end(), [](auto a, auto b) { return a.y < b.y; })->y;
+        const double ym = std::max(1e-6, std::max(last, high));
+        const double k = std::max(1e-4, 1. / span_x);
+        return {std::log(ym), first, std::log(k)};
+    }
+    if (method == Method::linear_quadratic_survival) {
+        const double y0 = first != 0. ? first : 1.;
+        const double a = (first > 0. && last > 0. && last < first) ? std::log(first / last) / span_x : .01;
+        return {y0, a, 0.};
+    }
+    if (method == Method::line_through_origin) {
+        double sxy = 0., sxx = 0.;
+        for (const auto& pt : points) { sxy += pt.x * pt.y; sxx += pt.x * pt.x; }
+        return {sxx > 0. ? sxy / sxx : 1.};
+    }
+    if (method == Method::segmental_linear) {
+        const auto mid = points.size() / 2;
+        const double x0 = points[mid].x > first_x && points[mid].x < last_x ? points[mid].x : std::midpoint(first_x, last_x);
+        const double overall = (last - first) / span_x;
+        const double m1 = (points[mid].x > first_x) ? (points[mid].y - first) / (points[mid].x - first_x) : overall;
+        const double m2 = (last_x > points[mid].x) ? (last - points[mid].y) / (last_x - points[mid].x) : overall;
+        return {first - m1 * first_x, m1, x0, m2};
+    }
+    if (method == Method::semilog_line) {
+        require(first_x > 0., "O modelo semilogarítmico exige valores X positivos.");
+        const double slope = (last - first) / (std::log10(last_x) - std::log10(first_x));
+        return {first - slope * std::log10(first_x), slope};
+    }
+    const bool allow_negative_x = method == Method::log_dose_response || method == Method::log_dose_response_3p ||
+                                  method == Method::dose_response_5p || method == Method::bell_shaped_dose_response ||
+                                  method == Method::biphasic_dose_response || method == Method::one_site_competition ||
+                                  method == Method::two_site_competition;
+    require(allow_negative_x || first_x >= 0., "O modelo exige valores X não negativos.");
+    if (method == Method::michaelis_menten || method == Method::one_site_binding) {
+        return {last, std::log(std::max(1e-6, last_x / 2.))};
+    }
     const auto [low, high] = std::minmax_element(points.begin(), points.end(),
         [](auto a, auto b) { return a.y < b.y; });
+    if (method == Method::one_site_total_ns) {
+        double ns = 0.;
+        if (points.size() >= 3 && points.back().x > points[points.size() - 2].x) {
+            ns = std::max(0., (points.back().y - points[points.size() - 2].y) / (points.back().x - points[points.size() - 2].x));
+        }
+        const double bmax = std::max(1e-6, last - first - ns * last_x);
+        return {bmax, std::log(std::max(1e-6, last_x * .25)), ns, first};
+    }
+    if (method == Method::two_site_specific) {
+        return {.5 * last, std::log(std::max(1e-6, last_x * .05)), .5 * last, std::log(std::max(1e-6, last_x * .8))};
+    }
+    if (method == Method::one_site_hill || method == Method::allosteric_sigmoidal) {
+        return {last, std::log(std::max(1e-6, last_x / 2.)), 0.};
+    }
+    if (method == Method::substrate_inhibition) {
+        const double vmax = std::max(1e-6, high->y * 1.5);
+        const double km = std::max(1e-6, high->x > 0. ? high->x * .3 : last_x * .2);
+        const double ki = std::max(1e-6, last_x * 1.5);
+        return {vmax, std::log(km), std::log(ki)};
+    }
+    if (method == Method::competitive_inhibition) {
+        const double vmax = std::max(1e-6, high->y * 1.2);
+        const double km = std::max(1e-6, last_x * .3);
+        return {std::log(vmax), std::log(km), std::log(km), 0.};
+    }
+    if (method == Method::beta_growth) {
+        const double ym = std::max(1e-12, high->y);
+        const double te = std::max(1e-12, last_x * 1.15);
+        const double tm = std::clamp(.6 * last_x, 0.1 * te, .85 * te);
+        return {std::log(ym), std::log(te), std::log(tm)};
+    }
+    if (method == Method::log_dose_response_3p) {
+        return {first <= last ? low->y : high->y, first <= last ? high->y : low->y, std::midpoint(first_x, last_x)};
+    }
+    if (method == Method::dose_response_5p) {
+        return {first <= last ? low->y : high->y, first <= last ? high->y : low->y, std::midpoint(first_x, last_x), 0., 0.};
+    }
+    if (method == Method::bell_shaped_dose_response) {
+        const double mid_ends = std::midpoint(first, last);
+        const bool upward = (high->y - mid_ends) >= (mid_ends - low->y);
+        const double dip = upward ? high->y : low->y;
+        const double peak_x = upward ? high->x : low->x;
+        const double ec1 = peak_x > first_x ? std::midpoint(first_x, peak_x) : std::lerp(first_x, last_x, .33);
+        const double ec2 = peak_x < last_x ? std::midpoint(peak_x, last_x) : std::lerp(first_x, last_x, .67);
+        return {first, dip, last, ec1, ec2, 0.};
+    }
+    if (method == Method::biphasic_dose_response) {
+        return {first <= last ? low->y : high->y, first <= last ? high->y : low->y, 0.,
+                std::lerp(first_x, last_x, .3), std::lerp(first_x, last_x, .7), 0.};
+    }
+    if (method == Method::one_site_competition) {
+        return {low->y, high->y, std::midpoint(first_x, last_x)};
+    }
+    if (method == Method::two_site_competition) {
+        return {low->y, high->y, 0., std::lerp(first_x, last_x, .3), std::lerp(first_x, last_x, .7)};
+    }
     double middle = std::midpoint(first_x, last_x);
     if (method == Method::dose_response) {
         const auto positive = std::find_if(points.begin(), points.end(), [](auto p) { return p.x > 0; });
+        require(positive != points.end() && last_x > 0., "O modelo dose-resposta exige ao menos um valor X positivo.");
         middle = std::midpoint(std::log10(positive->x), std::log10(last_x));
     }
     return {first <= last ? low->y : high->y, first <= last ? high->y : low->y, middle, 0.};
@@ -3129,6 +3492,10 @@ struct CurveDefinition {
 CurveDefinition curve_definition(Method method, const Analysis& options) {
     CurveDefinition model{method};
     if (method != Method::custom_curve) {
+        if (method == Method::competitive_inhibition) {
+            require(options.fixed_parameters[3].has_value() && *options.fixed_parameters[3] > 0.,
+                    "O parâmetro [I] deve ser fixado em um valor positivo na inibição competitiva.");
+        }
         for (const auto& name : nonlinear_parameter_labels(method)) model.settings.push_back({name});
         for (std::size_t i = 0; i < model.settings.size(); ++i) {
             if (const auto fixed = options.fixed_parameters[i]) {
@@ -3238,8 +3605,10 @@ CurveProblem curve_problem(const CurveDefinition& model, std::span<const CurveSa
                 ParameterBounds limits;
                 if (scale == ParameterScale::geometric_deviation) {
                     limits = {-30., 6.};
+                } else if (scale == ParameterScale::fraction) {
+                    limits = {-20., 20.};
                 } else if (scale == ParameterScale::positive) {
-                    const auto limit = is_dose_response(model.method) ? 8. : is_distribution_fit(model.method) ? 300. : 45.;
+                    const auto limit = is_steep_dose_model(model.method) ? 8. : is_distribution_fit(model.method) ? 300. : 45.;
                     limits = {-limit, limit};
                 }
                 if (setting.lower) limits.lower = *setting.lower;
@@ -3430,7 +3799,10 @@ double residual_squares(const CurveProblem& problem, const std::vector<double>& 
 
 std::vector<double> equilibrate(Observations& normal) {
     std::vector<double> scales;
-    for (std::size_t i = 0; i < normal.size(); ++i) scales.push_back(std::sqrt(std::max(normal[i][i], 1e-24)));
+    for (std::size_t i = 0; i < normal.size(); ++i) {
+        const auto diag = normal[i][i];
+        scales.push_back(std::sqrt(std::isfinite(diag) && diag > 1e-24 ? diag : 1e-24));
+    }
     for (std::size_t i = 0; i < normal.size(); ++i) for (std::size_t j = 0; j < normal.size(); ++j) {
         normal[i][j] /= scales[i] * scales[j];
     }
@@ -3459,6 +3831,18 @@ CurveFit weighted_step(const CurveProblem& problem, std::vector<double> paramete
         for (std::size_t i = 0; i < count; ++i) {
             system.normal[i][i] += damping;
             system.score[i] /= scales[i];
+        }
+        bool finite_system = true;
+        for (std::size_t i = 0; i < count && finite_system; ++i) {
+            if (!std::isfinite(system.score[i])) finite_system = false;
+            for (std::size_t j = 0; j < count && finite_system; ++j) {
+                if (!std::isfinite(system.normal[i][j])) finite_system = false;
+            }
+        }
+        if (!finite_system) {
+            damping *= 6;
+            if (damping > 1e13) break;
+            continue;
         }
         const auto delta = solve(std::move(system.normal), std::move(system.score));
         auto trial = parameters;
@@ -3551,10 +3935,13 @@ Line display_curve(const CurveProblem& problem, std::size_t index, const CurveFi
         return line;
     }
     const auto add = [&](double x) { line.points.push_back({x, problem.prediction(x, p)}); };
-    if (problem.model.method == Method::dose_response || problem.model.method == Method::lognormal) {
+    if (problem.model.method == Method::dose_response || problem.model.method == Method::lognormal ||
+        problem.model.method == Method::semilog_line) {
         if (xmin == 0) add(0);
         const auto positive = std::find_if(sample.data.begin(), sample.data.end(), [](auto point) { return point.x > 0; });
-        for (int i = 0; i <= 150; ++i) add(std::exp(std::lerp(std::log(positive->x), std::log(xmax), i / 150.)));
+        if (positive != sample.data.end() && xmax > 0.) {
+            for (int i = 0; i <= 150; ++i) add(std::exp(std::lerp(std::log(positive->x), std::log(xmax), i / 150.)));
+        }
     } else {
         for (int i = 0; i <= 150; ++i) add(std::lerp(xmin, xmax, i / 150.));
     }
@@ -3582,6 +3969,7 @@ AnalysisResult global_fit(const CurveDefinition& model, std::span<const CurveSam
     const auto metric = [&](std::wstring what, double value) {
         result.rows.push_back({L"Ajuste", std::move(what), num(value), L"", L"", L""});
     };
+    const auto ec50_indices = ec50_parameter_indices(method);
     for (std::size_t s = 0; s < samples.size(); ++s) {
         for (std::size_t p = 0; p < model.settings.size(); ++p) {
             const auto& setting = model.settings[p];
@@ -3592,20 +3980,25 @@ AnalysisResult global_fit(const CurveDefinition& model, std::span<const CurveSam
             auto label = setting.name;
             if (model.reports_local_intervals() && slot.free && problem.bounds[*slot.free].hits(fit.parameters[*slot.free])) label += L" (limite)";
             add(series_name, std::move(label), slot.value(fit.parameters), standard_error(slot), parameter_scale(method, p));
-            if (p == 2 && is_dose_response(method)) {
-                add(series_name, L"EC50", slot.value(fit.parameters), standard_error(slot), ParameterScale::base_ten);
+            for (const auto& [idx, ec_label] : ec50_indices) {
+                if (p == idx) {
+                    add(series_name, ec_label, slot.value(fit.parameters), standard_error(slot), ParameterScale::base_ten);
+                }
             }
         }
         result.curves.push_back(display_curve(problem, s, fit));
     }
-    if (is_dose_response(method) && samples.size() == 2 && model.settings[2].mode == ParameterMode::independent) {
-        const auto a = *problem.mapping[0][2].free, b = *problem.mapping[1][2].free;
+    if (ec50_indices.size() == 1 && samples.size() == 2 &&
+        model.settings[ec50_indices[0].first].mode == ParameterMode::independent) {
+        const auto p_idx = ec50_indices[0].first;
+        const auto a = *problem.mapping[0][p_idx].free, b = *problem.mapping[1][p_idx].free;
         const auto variance = fit.covariance.empty() ? nan :
             std::max(0., fit.covariance[a][a] + fit.covariance[b][b] - 2 * fit.covariance[a][b]);
         const auto shift = fit.parameters[b] - fit.parameters[a];
         const auto pair = samples[1].name + L" / " + samples[0].name;
-        add(pair, L"Δ log₁₀(EC50)", shift, std::sqrt(variance));
-        add(pair, L"Razão EC50", shift, std::sqrt(variance), ParameterScale::base_ten);
+        const bool is_ic50 = method == Method::one_site_competition;
+        add(pair, is_ic50 ? L"Δ log₁₀(IC50)" : L"Δ log₁₀(EC50)", shift, std::sqrt(variance));
+        add(pair, is_ic50 ? L"Razão IC50" : L"Razão EC50", shift, std::sqrt(variance), ParameterScale::base_ten);
     }
     metric(L"Observações", problem.observations);
     metric(L"Parâmetros livres", fit.parameters.size());
@@ -3744,16 +4137,19 @@ AnalysisResult nonlinear(const Table& table, Method method, const Analysis& opti
             const auto fit = minimize(problem, options.weighting, infer);
             auto parameters = problem.series_parameters(0, fit.parameters);
             std::vector<std::wstring> labels;
+            std::vector<std::size_t> param_indices;
             for (std::size_t i = 0; i < model.settings.size(); ++i) {
                 auto label = model.settings[i].name;
                 const auto free = problem.mapping[0][i].free;
                 if (!free) label += L" (fixo)";
                 else if (infer && problem.bounds[*free].hits(fit.parameters[*free])) label += L" (limite)";
                 labels.push_back(std::move(label));
+                param_indices.push_back(i);
             }
-            if (is_dose_response(method)) {
-                labels.push_back(L"EC50");
-                parameters.push_back(parameters[2]);
+            for (const auto& [idx, ec_label] : ec50_parameter_indices(method)) {
+                labels.push_back(ec_label);
+                parameters.push_back(parameters[idx]);
+                param_indices.push_back(idx);
             }
             std::vector<double> values;
             for (auto point : sample.data) values.push_back(point.y);
@@ -3767,7 +4163,7 @@ AnalysisResult nonlinear(const Table& table, Method method, const Analysis& opti
                 auto& row = result.rows.emplace_back(TextRows::value_type{sample.name, labels[i], num(from_fit_scale(estimate, scale)),
                                                     ntext(sample.data.size()), num(r2), num(fit.sse)});
                 if (infer) {
-                    const auto free = problem.mapping[0][i].free;
+                    const auto free = problem.mapping[0][param_indices[i]].free;
                     const auto se = free && !fit.covariance.empty() ?
                         std::sqrt(std::max(0., fit.covariance[*free][*free])) : nan;
                     row.insert(row.end(), {num(se * scale_derivative(estimate, scale)),
@@ -4044,19 +4440,42 @@ std::wstring method_label(Method method) {
         L"Regressão polinomial · 3º grau", L"Regressão polinomial · 4º grau",
         L"Regressão polinomial · 5º grau", L"Regressão polinomial · 6º grau",
         L"Associação exponencial", L"Crescimento exponencial", L"Crescimento logístico",
-        L"Crescimento de Gompertz", L"Ligação em um sítio", L"Onda senoidal"};
+        L"Crescimento de Gompertz", L"Ligação em um sítio", L"Onda senoidal",
+        L"Testes de normalidade e lognormalidade", L"Identificar outliers (ROUT / Grubbs)",
+        L"Kolmogorov–Smirnov (duas amostras)", L"Teste t pareado por razão",
+        L"ANOVA de Brown–Forsythe", L"ANOVA hierárquica de uma via",
+        L"Qui-quadrado de tendência", L"Teste diagnóstico (2 × 2)",
+        L"Qui-quadrado de aderência", L"Teste binomial",
+        L"Gehan–Breslow–Wilcoxon", L"Log-rank de tendência",
+        L"Matriz de correlação", L"Comparar inclinações e interceptos",
+        L"Regressão de Deming (Modelo II)", L"Regressão logística binária",
+        L"Regressão de Poisson", L"Spline cúbica / Akima / LOWESS",
+        L"Suavizar / Derivar / Integrar", L"Estatísticas por linha",
+        L"Decaimento exponencial em duas fases", L"Associação exponencial em duas fases",
+        L"Platô seguido de decaimento", L"Log-dose–resposta (3 parâmetros)",
+        L"Dose–resposta assimétrica (5 parâmetros)", L"Dose–resposta em sino",
+        L"Dose–resposta bifásica", L"Ligação em um sítio · total e inespecífica",
+        L"Ligação específica em dois sítios", L"Ligação em um sítio com Hill",
+        L"Competição em um sítio", L"Competição em dois sítios",
+        L"Cinética alostérica sigmoidal", L"Inibição pelo substrato",
+        L"Inibição competitiva", L"Reta pela origem",
+        L"Regressão linear segmentada", L"Reta semilogarítmica",
+        L"Crescimento beta", L"Onda senoidal amortecida",
+        L"Platô exponencial", L"Sobrevivência linear-quadrática"};
+    static_assert(names.size() == static_cast<std::size_t>(Method::linear_quadratic_survival) + 1);
     return names.at(static_cast<std::size_t>(method));
 }
 
 std::wstring comparison_test_label(ComparisonTest test) {
     static constexpr std::array labels{L"Tukey", L"Dunnett", L"Bonferroni", L"Šídák", L"Holm–Šídák",
         L"LSD de Fisher / t sem ajuste", L"Benjamini–Hochberg", L"Benjamini–Yekutieli", L"Games–Howell", L"Tamhane T2",
-        L"Dunn", L"Dunn sem ajuste", L"Benjamini–Krieger–Yekutieli", L"Dunnett T3"};
+        L"Dunn", L"Dunn sem ajuste", L"Benjamini–Krieger–Yekutieli", L"Dunnett T3", L"Newman–Keuls"};
     return labels.at(static_cast<std::size_t>(test));
 }
 
 bool supports_multiple_comparisons(Method method) {
-    return method == Method::anova || method == Method::welch_anova || method == Method::two_way ||
+    return method == Method::anova || method == Method::welch_anova || method == Method::brown_forsythe_anova ||
+           method == Method::nested_one_way_anova || method == Method::two_way ||
            method == Method::three_way || method == Method::kruskal_wallis || method == Method::friedman ||
            method == Method::p_values || method == Method::repeated_anova || method == Method::repeated_gg ||
            method == Method::mixed_one_way;
@@ -4072,6 +4491,7 @@ std::optional<Method> linked_plot_method(PlotKind kind) {
     if (kind == PlotKind::bland_altman) return Method::bland_altman;
     if (kind == PlotKind::p_distribution) return Method::p_values;
     if (kind == PlotKind::histogram) return Method::frequency_distribution;
+    if (kind == PlotKind::qq_plot) return Method::normality_tests;
     return std::nullopt;
 }
 
@@ -4079,38 +4499,57 @@ std::vector<Method> compatible_methods(TableKind kind) {
     using M = Method;
     switch (kind) {
     case TableKind::xy: return {M::describe, M::linear, M::quadratic, M::cubic, M::quartic, M::quintic, M::sextic,
-                                M::exponential_decay, M::exponential_association, M::exponential_growth,
-                                M::logistic_growth, M::gompertz_growth, M::michaelis_menten, M::one_site_binding,
-                                M::dose_response, M::log_dose_response, M::sine_wave, M::gaussian, M::two_gaussians, M::lognormal,
-                                M::lorentzian, M::two_lorentzians, M::cumulative_gaussian_fraction,
-                                M::cumulative_gaussian_percent, M::cumulative_gaussian_count, M::custom_curve,
-                                M::area, M::frequency_distribution};
-    case TableKind::contingency: return {M::contingency, M::fisher, M::odds, M::parts};
-    case TableKind::parts: return {M::parts};
-    case TableKind::survival: return {M::kaplan_meier, M::log_rank};
-    case TableKind::nested: return {M::nested_welch, M::describe};
-    case TableKind::grouped: return {M::describe, M::two_way, M::three_way, M::repeated_rows, M::repeated_columns,
-                                    M::repeated_rows_gg, M::repeated_columns_gg, M::mixed_rows, M::mixed_columns,
-                                    M::repeated_both, M::repeated_both_gg, M::mixed_both, M::mixed_both_gg,
-                                    M::repeated_three_way, M::mixed_three_way, M::rowwise_welch, M::holm_welch,
-                                    M::frequency_distribution};
-    case TableKind::variables: return {M::describe, M::multiple_linear, M::one_sample, M::welch, M::student, M::paired,
-        M::anova, M::repeated_anova, M::holm_welch, M::pearson, M::spearman, M::bland_altman, M::roc,
-        M::mann_whitney, M::wilcoxon_paired, M::wilcoxon_one_sample, M::kruskal_wallis, M::friedman,
-        M::welch_anova, M::repeated_gg, M::mixed_one_way, M::p_values, M::frequency_distribution};
-    default: return {M::describe, M::one_sample, M::welch, M::student, M::paired, M::anova,
-        M::repeated_anova, M::holm_welch, M::pearson, M::spearman, M::bland_altman, M::roc,
-        M::mann_whitney, M::wilcoxon_paired, M::wilcoxon_one_sample, M::kruskal_wallis, M::friedman,
-        M::welch_anova, M::repeated_gg, M::mixed_one_way, M::p_values, M::frequency_distribution};
+                                M::line_through_origin, M::segmental_linear, M::semilog_line,
+                                M::compare_linear_slopes, M::deming_regression, M::logistic_regression, M::poisson_regression,
+                                M::fit_spline_lowess, M::smooth_differentiate_integrate, M::row_statistics,
+                                M::exponential_decay, M::two_phase_decay, M::exponential_association, M::two_phase_association,
+                                M::plateau_then_decay, M::exponential_growth, M::exponential_plateau,
+                                M::logistic_growth, M::gompertz_growth, M::beta_growth,
+                                M::michaelis_menten, M::allosteric_sigmoidal, M::substrate_inhibition, M::competitive_inhibition,
+                                M::one_site_binding, M::one_site_total_ns, M::two_site_specific, M::one_site_hill,
+                                M::one_site_competition, M::two_site_competition,
+                                M::dose_response, M::log_dose_response, M::log_dose_response_3p, M::dose_response_5p,
+                                M::bell_shaped_dose_response, M::biphasic_dose_response,
+                                M::sine_wave, M::damped_sine_wave, M::linear_quadratic_survival,
+                                M::gaussian, M::two_gaussians, M::lognormal, M::lorentzian, M::two_lorentzians,
+                                M::cumulative_gaussian_fraction, M::cumulative_gaussian_percent, M::cumulative_gaussian_count,
+                                M::custom_curve, M::area, M::frequency_distribution, M::normality_tests, M::identify_outliers};
+    case TableKind::contingency: return {M::contingency, M::fisher, M::odds, M::chi_square_trend, M::diagnostic_test, M::parts};
+    case TableKind::parts: return {M::parts, M::parts_goodness_of_fit, M::binomial_test};
+    case TableKind::survival: return {M::kaplan_meier, M::log_rank, M::gehan_breslow_wilcoxon, M::log_rank_trend};
+    case TableKind::nested: return {M::nested_one_way_anova, M::nested_welch, M::describe};
+    case TableKind::grouped: return {M::describe, M::row_statistics, M::normality_tests, M::two_way, M::three_way,
+                                    M::repeated_rows, M::repeated_columns, M::repeated_rows_gg, M::repeated_columns_gg,
+                                    M::mixed_rows, M::mixed_columns, M::repeated_both, M::repeated_both_gg,
+                                    M::mixed_both, M::mixed_both_gg, M::repeated_three_way, M::mixed_three_way,
+                                    M::rowwise_welch, M::holm_welch, M::frequency_distribution};
+    case TableKind::variables: return {M::describe, M::normality_tests, M::identify_outliers, M::multiple_linear,
+        M::logistic_regression, M::poisson_regression, M::correlation_matrix, M::one_sample, M::welch, M::student, M::paired,
+        M::ratio_paired_t, M::anova, M::repeated_anova, M::holm_welch, M::pearson, M::spearman, M::bland_altman, M::roc,
+        M::mann_whitney, M::kolmogorov_smirnov_2sample, M::wilcoxon_paired, M::wilcoxon_one_sample,
+        M::kruskal_wallis, M::friedman, M::welch_anova, M::brown_forsythe_anova, M::repeated_gg, M::mixed_one_way,
+        M::p_values, M::frequency_distribution};
+    default: return {M::describe, M::normality_tests, M::identify_outliers, M::one_sample, M::welch, M::student, M::paired,
+        M::ratio_paired_t, M::anova, M::repeated_anova, M::holm_welch, M::pearson, M::spearman, M::correlation_matrix,
+        M::bland_altman, M::roc, M::mann_whitney, M::kolmogorov_smirnov_2sample, M::wilcoxon_paired,
+        M::wilcoxon_one_sample, M::kruskal_wallis, M::friedman, M::welch_anova, M::brown_forsythe_anova,
+        M::repeated_gg, M::mixed_one_way, M::p_values, M::frequency_distribution};
     }
 }
 
 std::size_t default_column_count(Method method, std::size_t available) {
     using M = Method;
-    if (method == M::wilcoxon_one_sample || method == M::p_values) return std::min<std::size_t>(available, 1);
-    if (method == M::welch || method == M::student || method == M::paired || method == M::bland_altman ||
-        method == M::mann_whitney || method == M::wilcoxon_paired || method == M::roc ||
-        method == M::fisher || method == M::odds) return std::min<std::size_t>(available, 2);
+    if (method == M::wilcoxon_one_sample || method == M::p_values ||
+        method == M::binomial_test || method == M::parts_goodness_of_fit) {
+        return std::min<std::size_t>(available, 1);
+    }
+    if (method == M::welch || method == M::student || method == M::paired || method == M::ratio_paired_t ||
+        method == M::bland_altman || method == M::mann_whitney || method == M::kolmogorov_smirnov_2sample ||
+        method == M::wilcoxon_paired || method == M::roc || method == M::fisher || method == M::odds ||
+        method == M::diagnostic_test || method == M::deming_regression ||
+        method == M::logistic_regression || method == M::poisson_regression) {
+        return std::min<std::size_t>(available, 2);
+    }
     return available;
 }
 
@@ -4121,7 +4560,8 @@ bool is_fit(Method method) {
            method == M::logistic_growth || method == M::gompertz_growth ||
            method == M::michaelis_menten || method == M::one_site_binding ||
            method == M::sine_wave || is_dose_response(method) || method == M::custom_curve ||
-           is_distribution_fit(method);
+           is_distribution_fit(method) ||
+           (method >= M::two_phase_decay && method <= M::linear_quadratic_survival);
 }
 
 bool is_polynomial_fit(Method method) { return polynomial_terms(method) != 0; }
@@ -4129,15 +4569,40 @@ bool is_polynomial_fit(Method method) { return polynomial_terms(method) != 0; }
 std::vector<std::wstring> nonlinear_parameter_labels(Method method) {
     using M = Method;
     if (method == M::exponential_decay) return {L"Platô", L"Amplitude inicial", L"k"};
+    if (method == M::two_phase_decay) return {L"Platô", L"Amplitude rápida", L"k rápido", L"Amplitude lenta", L"k lento"};
     if (method == M::exponential_association) return {L"Y0", L"Platô", L"k"};
+    if (method == M::two_phase_association) return {L"Y0", L"Amplitude rápida", L"k rápido", L"Amplitude lenta", L"k lento"};
+    if (method == M::plateau_then_decay) return {L"Y0", L"Platô", L"k", L"X0"};
     if (method == M::exponential_growth) return {L"Y0", L"k"};
-    if (method == M::logistic_growth || method == M::gompertz_growth) return {L"YM", L"Y0", L"k"};
+    if (method == M::logistic_growth || method == M::gompertz_growth || method == M::exponential_plateau) return {L"YM", L"Y0", L"k"};
+    if (method == M::beta_growth) return {L"YM", L"Te", L"Tm"};
     if (method == M::michaelis_menten) return {L"Vmax", L"Km"};
+    if (method == M::allosteric_sigmoidal) return {L"Vmax", L"Khalf", L"h"};
+    if (method == M::substrate_inhibition) return {L"Vmax", L"Km", L"Ki"};
+    if (method == M::competitive_inhibition) return {L"Vmax", L"Km", L"Ki", L"[I]"};
     if (method == M::one_site_binding) return {L"Bmax", L"Kd"};
-    if (method == M::sine_wave) return {L"Amplitude", L"Comprimento de onda", L"Fase"};
-    if (is_dose_response(method)) {
-        return {L"Platô à esquerda", L"Platô à direita", L"log₁₀(EC50)", L"Hill"};
+    if (method == M::one_site_total_ns) return {L"Bmax", L"Kd", L"NS", L"Fundo"};
+    if (method == M::two_site_specific) return {L"BmaxHi", L"KdHi", L"BmaxLo", L"KdLo"};
+    if (method == M::one_site_hill) return {L"Bmax", L"Kd", L"h"};
+    if (method == M::one_site_competition) return {L"Platô inferior", L"Platô superior", L"log₁₀(IC50)"};
+    if (method == M::two_site_competition) {
+        return {L"Platô inferior", L"Platô superior", L"Fração alta afinidade", L"log₁₀(IC50) alto", L"log₁₀(IC50) baixo"};
     }
+    if (method == M::sine_wave) return {L"Amplitude", L"Comprimento de onda", L"Fase"};
+    if (method == M::damped_sine_wave) return {L"Amplitude", L"k", L"Comprimento de onda", L"Fase"};
+    if (is_dose_response(method)) return {L"Platô à esquerda", L"Platô à direita", L"log₁₀(EC50)", L"Hill"};
+    if (method == M::log_dose_response_3p) return {L"Platô à esquerda", L"Platô à direita", L"log₁₀(EC50)"};
+    if (method == M::dose_response_5p) return {L"Platô à esquerda", L"Platô à direita", L"log₁₀(EC50)", L"Hill", L"Assimetria (S)"};
+    if (method == M::bell_shaped_dose_response) {
+        return {L"Platô 1", L"Vale", L"Platô 2", L"log₁₀(EC50) 1", L"log₁₀(EC50) 2", L"nH"};
+    }
+    if (method == M::biphasic_dose_response) {
+        return {L"Platô à esquerda", L"Platô à direita", L"Fração", L"log₁₀(EC50) 1", L"log₁₀(EC50) 2", L"nH"};
+    }
+    if (method == M::line_through_origin) return {L"Inclinação"};
+    if (method == M::segmental_linear) return {L"Intercepto 1", L"Inclinação 1", L"X0", L"Inclinação 2"};
+    if (method == M::semilog_line) return {L"Intercepto", L"Inclinação"};
+    if (method == M::linear_quadratic_survival) return {L"Y0", L"A", L"B"};
     if (method == M::gaussian) return {L"Amplitude", L"Média", L"DP"};
     if (method == M::two_gaussians) return {L"Amplitude 1", L"Média 1", L"DP 1", L"Amplitude 2", L"Média 2", L"DP 2"};
     if (method == M::lognormal) return {L"A", L"Média geométrica", L"DP geométrico"};
@@ -4237,6 +4702,7 @@ AnalysisResult analyze(const Table& table, const Analysis& command) {
         const auto scale = parameter_scale(method, i);
         require(scale != ParameterScale::positive || value > 0., "O parâmetro fixo deve ser positivo.");
         require(scale != ParameterScale::geometric_deviation || value > 1., "O DP geométrico fixo deve ser maior que 1.");
+        require(scale != ParameterScale::fraction || (value > 0. && value < 1.), "A fração fixa deve ficar entre 0 e 1.");
     }
     const auto& cols = command.columns;
     require(!cols.empty() && std::all_of(cols.begin(), cols.end(), [&](auto col) {
@@ -4244,15 +4710,47 @@ AnalysisResult analyze(const Table& table, const Analysis& command) {
     }), "Selecione colunas do tipo Valor.");
     if (method == M::describe) {
         AnalysisResult result{{L"Série", L"n", L"Média", L"Mediana", L"DP", L"EPM", L"Mínimo", L"Máximo",
-                               L"IC95% inf.", L"IC95% sup."}};
+                               L"IC95% inf.", L"IC95% sup.", L"Q1", L"Q3", L"IQR", L"CV (%)", L"Média geométrica"}};
         for (auto col : cols) {
             auto values = observed(numeric_column(table, col));
             std::sort(values.begin(), values.end());
             const auto s = summarize(values);
             const auto ci = s.n > 1 ? t_975(s.n - 1.) * s.sem() : nan;
+            const auto q1 = percentile_sorted(values, .25);
+            const auto q3 = percentile_sorted(values, .75);
+            const auto iqr = q3 - q1;
+            const auto cv = (s.n > 1 && s.mean != 0.) ? 100. * s.sd / std::abs(s.mean) : nan;
+            double geom = nan;
+            if (!values.empty() && values.front() > 0.) {
+                double log_sum = 0.;
+                for (auto v : values) log_sum += std::log(v);
+                geom = std::exp(log_sum / values.size());
+            }
             result.rows.push_back({table.columns[col].name, ntext(s.n), num(s.mean), num(median_sorted(values)),
                 num(s.sd), num(s.sem()), num(values.empty() ? nan : values.front()),
-                num(values.empty() ? nan : values.back()), num(s.mean - ci), num(s.mean + ci)});
+                num(values.empty() ? nan : values.back()), num(s.mean - ci), num(s.mean + ci),
+                num(q1), num(q3), num(iqr), num(cv), num(geom)});
+        }
+        return result;
+    }
+    if (method >= M::normality_tests && method <= M::row_statistics) {
+        auto result = analyze_extra(table, command);
+        if (command.comparisons) {
+            if (method == M::brown_forsythe_anova) {
+                std::vector<SampleSummary> bf_samples;
+                for (auto col : cols) bf_samples.push_back(summarize(numeric_column(table, col)));
+                result.comparisons = one_way_comparisons(table, cols, bf_samples, *command.comparisons);
+            } else if (method == M::nested_one_way_anova) {
+                require(command.comparisons->scope == ComparisonScope::groups,
+                        "Use os grupos selecionados para comparações após ANOVA hierárquica.");
+                const auto nested = nested_comparison_input(table, cols);
+                std::vector<ComparisonBlock> blocks{{L"Grupos", {}}};
+                for (std::size_t i = 0; i < nested.group_names.size(); ++i) {
+                    blocks.front().levels.push_back({nested.group_names[i], nested.group_means[i],
+                                                     1. / nested.group_counts[i], nested.df_error});
+                }
+                result.comparisons = compare_means(blocks, *command.comparisons, nested.ms_error, nested.df_error);
+            }
         }
         return result;
     }

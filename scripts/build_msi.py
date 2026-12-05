@@ -11,9 +11,9 @@ EXE_PATH = DIST / "Graphium.exe"
 ICON_PATH = ROOT / "assets" / "graphium.ico"
 README_PATH = ROOT / "README.md"
 LICENSE_PATH = ROOT / "LICENSE"
-MSI_PATH = DIST / "Graphium-1.1.0-x64.msi"
+MSI_PATH = DIST / "Graphium-1.2.0-x64.msi"
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 UPGRADE_CODE = "{B7A6F4C0-8E2B-4E91-9A2D-7F3E912C4B10}"
 
 
@@ -23,8 +23,8 @@ def build_msi() -> int:
             print(f"Missing required file: {required}", file=sys.stderr)
             return 1
 
-    if MSI_PATH.exists():
-        MSI_PATH.unlink()
+    for old_msi in DIST.glob("Graphium-*-x64.msi"):
+        old_msi.unlink()
 
     db = msilib.init_database(
         str(MSI_PATH),

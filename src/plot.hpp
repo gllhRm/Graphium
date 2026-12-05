@@ -1,6 +1,8 @@
 #pragma once
 #include "analysis.hpp"
 
+#include <cstdint>
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -22,6 +24,9 @@ struct Shape {
     std::vector<Point> path;
     std::optional<COLORREF> fill;
     std::optional<PlotClip> clip;
+    float stroke = 1.3f;
+    std::uint8_t alpha = 255;
+    bool data_mark = false;
 };
 struct Figure {
     int width, height;
@@ -30,6 +35,7 @@ struct Figure {
 
 Figure draw_graph(const Project&, const Graph&, int width, int height);
 Figure draw_layout(const Project&, const Layout&, int width, int height);
+Figure animate_figure(const Figure& target, double progress);
 void paint_figure(HDC, const Figure&);
 void export_svg(const std::filesystem::path&, const Figure&, bool transparent = false);
 enum class RasterFormat { png, jpeg, bmp, tiff };

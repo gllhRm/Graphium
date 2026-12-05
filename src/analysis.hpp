@@ -17,7 +17,16 @@ enum class Method : std::uint32_t {
     gaussian, two_gaussians, lognormal, lorentzian, two_lorentzians,
     cumulative_gaussian_fraction, cumulative_gaussian_percent, cumulative_gaussian_count,
     cubic, quartic, quintic, sextic,
-    exponential_association, exponential_growth, logistic_growth, gompertz_growth, one_site_binding, sine_wave
+    exponential_association, exponential_growth, logistic_growth, gompertz_growth, one_site_binding, sine_wave,
+    normality_tests, identify_outliers, kolmogorov_smirnov_2sample, ratio_paired_t, brown_forsythe_anova,
+    nested_one_way_anova, chi_square_trend, diagnostic_test, parts_goodness_of_fit, binomial_test,
+    gehan_breslow_wilcoxon, log_rank_trend, correlation_matrix, compare_linear_slopes, deming_regression,
+    logistic_regression, poisson_regression, fit_spline_lowess, smooth_differentiate_integrate, row_statistics,
+    two_phase_decay, two_phase_association, plateau_then_decay, log_dose_response_3p, dose_response_5p,
+    bell_shaped_dose_response, biphasic_dose_response, one_site_total_ns, two_site_specific, one_site_hill,
+    one_site_competition, two_site_competition, allosteric_sigmoidal, substrate_inhibition, competitive_inhibition,
+    line_through_origin, segmental_linear, semilog_line, beta_growth, damped_sine_wave,
+    exponential_plateau, linear_quadratic_survival
 };
 
 struct Point { double x, y; };

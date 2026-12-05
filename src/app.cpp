@@ -2,6 +2,10 @@
 #include "script.hpp"
 #include "equation.hpp"
 #include "frequency.hpp"
+#include "analysis_extra.hpp"
+#include "tutorial.hpp"
+#include "presets.hpp"
+#include "animation.hpp"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -11,9 +15,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cwchar>
 #include <cwctype>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -21,25 +27,65 @@
 namespace graphium {
 namespace {
 
-constexpr COLORREF paper = RGB(255, 255, 255), rail = RGB(247, 247, 248);
-constexpr COLORREF ink = RGB(25, 26, 30), muted = RGB(83, 86, 94);
-constexpr COLORREF rule = RGB(217, 219, 225), accent = RGB(0, 47, 167);
-constexpr COLORREF active_fill = RGB(234, 239, 252);
-constexpr int rail_width = 224;
+constexpr COLORREF paper = swiss_paper, rail = swiss_surface;
+constexpr COLORREF ink = swiss_ink, muted = swiss_muted;
+constexpr COLORREF rule = swiss_rule, accent = swiss_accent;
+constexpr COLORREF active_fill = swiss_active_tint;
 constexpr wchar_t window_class[] = L"GraphiumDesktop";
 constexpr wchar_t dialog_class[] = L"GraphiumEditor";
 constexpr wchar_t method_class[] = L"GraphiumMethodPicker";
 constexpr wchar_t table_picker_class[] = L"GraphiumTablePicker";
+constexpr wchar_t tutorial_browser_class[] = L"GraphiumTutorialBrowser";
+constexpr wchar_t tutorial_detail_class[] = L"GraphiumTutorialDetail";
 constexpr wchar_t canvas_class[] = L"GraphiumFigure";
 enum Pane { Data, Results, Graphs, Layouts };
 enum Command {
     new_project = 100, open_project, save, save_as, import_file, example, quit, undo, redo,
     add_table, rename_table, delete_table, add_column, edit_column, delete_column, delete_row,
-    exclude_cell, edit_cell, copy_cells, paste_cells, add_analysis, add_graph, add_layout, edit_item,
+    exclude_cell, edit_cell, copy_cells, paste_cells, paste_transpose, add_analysis, add_graph, add_layout, edit_item,
     delete_item, export_csv, export_pzfx, export_figure, about, transform_table, edit_transform, execute_script,
-    simulate_data, regenerate_data, toggle_comparisons, duplicate_table, duplicate_family,
+    simulate_data, regenerate_data, toggle_comparisons, clean_outliers, duplicate_table, duplicate_family,
+    util_transpose, util_sort, util_reverse, util_prune, util_remove_baseline, util_create_series,
+    customize_presets, show_tutorials,
     tables_control = 400, records_control, grid_control, cell_control, project_control, panes_control,
     view_data = 500, view_results, view_graphs, view_layouts
+};
+
+struct RedrawGuard {
+    HWND target = nullptr;
+    explicit RedrawGuard(HWND hwnd) : target(hwnd) {
+        if (target) SendMessageW(target, WM_SETREDRAW, FALSE, 0);
+    }
+    ~RedrawGuard() {
+        if (target) {
+            SendMessageW(target, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(target, nullptr, TRUE);
+        }
+    }
+    RedrawGuard(const RedrawGuard&) = delete;
+    RedrawGuard& operator=(const RedrawGuard&) = delete;
+};
+
+struct DcGuard {
+    HWND target = nullptr;
+    HDC dc = nullptr;
+    explicit DcGuard(HWND hwnd) : target(hwnd), dc(hwnd ? GetDC(hwnd) : nullptr) {}
+    ~DcGuard() {
+        if (target && dc) ReleaseDC(target, dc);
+    }
+    operator HDC() const { return dc; }
+    DcGuard(const DcGuard&) = delete;
+    DcGuard& operator=(const DcGuard&) = delete;
+};
+
+struct ClipboardGuard {
+    bool open = false;
+    explicit ClipboardGuard(HWND owner) : open(OpenClipboard(owner) != FALSE) {}
+    ~ClipboardGuard() {
+        if (open) CloseClipboard();
+    }
+    ClipboardGuard(const ClipboardGuard&) = delete;
+    ClipboardGuard& operator=(const ClipboardGuard&) = delete;
 };
 
 std::wstring read_window_text(HWND window) {
@@ -123,12 +169,12 @@ void draw_label(HDC dc, RECT bounds, std::wstring_view label, HFONT font, COLORR
     SelectObject(dc, previous_font);
 }
 
-void draw_action(const DRAWITEMSTRUCT& item, HFONT font, bool primary) {
+void draw_action(const DRAWITEMSTRUCT& item, HFONT font, bool primary, int radius = 6) {
     auto bounds = item.rcItem;
     const bool enabled = !(item.itemState & ODS_DISABLED);
     const bool pressed = item.itemState & ODS_SELECTED;
     fill_rounded(item.hDC, bounds, !enabled ? rail : primary ? accent : pressed ? active_fill : paper,
-                 enabled && (primary || pressed) ? accent : rule, 6);
+                 enabled && (primary || pressed) ? accent : rule, radius);
     draw_label(item.hDC, bounds, read_window_text(item.hwndItem), font,
                enabled && primary ? paper : enabled ? ink : muted, DT_CENTER);
     if (item.itemState & ODS_FOCUS) {
@@ -163,22 +209,340 @@ std::wstring extension(const std::filesystem::path& path) {
     return suffix;
 }
 
+template<class KeyHandler>
+void run_modal(HWND owner, HWND window, HWND initial_focus, const KeyHandler& handle_key) {
+    const auto previous_focus = GetFocus();
+    EnableWindow(owner, FALSE);
+    ShowWindow(window, SW_SHOW);
+    if (initial_focus) SetFocus(initial_focus);
+    MSG message{};
+    while (IsWindow(window)) {
+        const auto status = GetMessageW(&message, nullptr, 0, 0);
+        if (status <= 0) {
+            if (!status) PostQuitMessage(static_cast<int>(message.wParam));
+            break;
+        }
+        if (!handle_key(message) && !IsDialogMessageW(window, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    if (IsWindow(window)) DestroyWindow(window);
+    EnableWindow(owner, TRUE);
+    SetActiveWindow(owner);
+    if (IsChild(owner, previous_focus)) SetFocus(previous_focus);
+}
+
+std::wstring format_steps_text(const TutorialEntry& entry) {
+    std::wstring out;
+    for (std::size_t i = 0; i < entry.steps.size(); ++i) {
+        if (i > 0) out += L"\r\n";
+        out += std::to_wstring(i + 1) + L". " + entry.steps[i];
+    }
+    return out;
+}
+
+struct TutorialDetail {
+    HFONT font = nullptr, bold = nullptr;
+    const TutorialEntry& entry;
+    bool allow_test = true;
+    bool load_and_test = false;
+    HWND group_lbl = nullptr, title_lbl = nullptr, formula_lbl = nullptr;
+    HBRUSH card_brush = nullptr;
+};
+
+LRESULT CALLBACK tutorial_detail_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
+    if (event == WM_NCCREATE) {
+        const auto create = reinterpret_cast<CREATESTRUCTW*>(l);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        enable_rounded_window(hwnd);
+    }
+    auto* detail = reinterpret_cast<TutorialDetail*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!detail) return DefWindowProcW(hwnd, event, w, l);
+    if (event == WM_CREATE) {
+        detail->card_brush = CreateSolidBrush(rail);
+        detail->group_lbl = control(hwnd, L"STATIC", detail->entry.group.c_str(), WS_VISIBLE | SS_LEFT, 0, detail->bold);
+        MoveWindow(detail->group_lbl, 24, 18, 532, 22, TRUE);
+        detail->title_lbl = control(hwnd, L"STATIC", detail->entry.title.c_str(), WS_VISIBLE | SS_LEFT, 0, detail->bold);
+        MoveWindow(detail->title_lbl, 24, 42, 532, 26, TRUE);
+        const auto summary = control(hwnd, L"STATIC", detail->entry.summary.c_str(), WS_VISIBLE | SS_LEFT, 0, detail->font);
+        MoveWindow(summary, 24, 74, 532, 76, TRUE);
+        const auto fhead = control(hwnd, L"STATIC", L"Fórmula / Regra", WS_VISIBLE | SS_LEFT, 0, detail->bold);
+        MoveWindow(fhead, 24, 156, 532, 20, TRUE);
+        detail->formula_lbl = control(hwnd, L"STATIC", detail->entry.formula.c_str(), WS_VISIBLE | SS_LEFT, 0, detail->font);
+        MoveWindow(detail->formula_lbl, 34, 184, 512, 40, TRUE);
+        const auto shead = control(hwnd, L"STATIC", L"Passo a passo no Graphium", WS_VISIBLE | SS_LEFT, 0, detail->bold);
+        MoveWindow(shead, 24, 238, 532, 20, TRUE);
+        const auto steps = control(hwnd, L"STATIC", format_steps_text(detail->entry).c_str(), WS_VISIBLE | SS_LEFT, 0, detail->font);
+        MoveWindow(steps, 24, 262, 532, 86, TRUE);
+        const auto cancel = control(hwnd, L"BUTTON", L"Voltar", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, detail->font);
+        MoveWindow(cancel, detail->allow_test ? 276 : 464, 360, 92, 32, TRUE);
+        if (detail->allow_test) {
+            const auto test_btn = control(hwnd, L"BUTTON", L"Carregar exemplo e testar", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, IDOK, detail->bold);
+            MoveWindow(test_btn, 376, 360, 180, 32, TRUE);
+        }
+        return 0;
+    }
+    if (event == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        const auto dc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        fill(dc, rc, paper);
+        fill_rounded(dc, {24, 178, 556, 230}, rail, rule, 6);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (event == WM_CTLCOLORSTATIC) {
+        const auto dc = reinterpret_cast<HDC>(w);
+        const auto child = reinterpret_cast<HWND>(l);
+        if (child == detail->formula_lbl) {
+            SetTextColor(dc, accent);
+            SetBkColor(dc, rail);
+            return reinterpret_cast<LRESULT>(detail->card_brush);
+        }
+        SetTextColor(dc, child == detail->group_lbl ? accent : ink);
+        SetBkColor(dc, paper);
+        return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
+    }
+    if (event == WM_DRAWITEM) {
+        const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(l);
+        draw_action(item, item.CtlID == IDOK ? detail->bold : detail->font, item.CtlID == IDOK);
+        return TRUE;
+    }
+    if (event == WM_COMMAND && (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL)) {
+        if (LOWORD(w) == IDOK) detail->load_and_test = true;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (event == WM_DESTROY) {
+        if (detail->card_brush) { DeleteObject(detail->card_brush); detail->card_brush = nullptr; }
+    }
+    return DefWindowProcW(hwnd, event, w, l);
+}
+
+bool show_tutorial_detail(HWND owner, HFONT font, HFONT bold, const TutorialEntry& entry, bool allow_test = true) {
+    TutorialDetail detail{font, bold ? bold : font, entry, allow_test};
+    RECT ref{};
+    GetWindowRect(owner, &ref);
+    constexpr int width = 596, height = 442;
+    const auto hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, tutorial_detail_class,
+        (L"Guia · " + entry.title).c_str(), WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        (ref.left + ref.right - width) / 2, (ref.top + ref.bottom - height) / 2,
+        width, height, owner, nullptr, GetModuleHandleW(nullptr), &detail);
+    if (!hwnd) throw std::runtime_error("Não foi possível abrir o guia contextual.");
+    run_modal(owner, hwnd, GetDlgItem(hwnd, allow_test ? IDOK : IDCANCEL), [&](MSG& message) {
+        if (message.message != WM_KEYDOWN || (message.wParam != VK_RETURN && message.wParam != VK_ESCAPE)) return false;
+        SendMessageW(hwnd, WM_COMMAND, (message.wParam == VK_RETURN && allow_test) ? IDOK : IDCANCEL, 0);
+        return true;
+    });
+    return detail.load_and_test;
+}
+
+struct TutorialBrowser {
+    HFONT font = nullptr, bold = nullptr;
+    HWND cat_combo = nullptr, search = nullptr, list = nullptr, empty = nullptr;
+    HWND group_lbl = nullptr, title_lbl = nullptr, summary_lbl = nullptr, formula_lbl = nullptr, steps_lbl = nullptr;
+    HWND load_btn = nullptr, test_btn = nullptr;
+    HBRUSH card_brush = nullptr;
+    std::vector<const TutorialEntry*> matches;
+    const TutorialEntry* selected = nullptr;
+    bool test_now = false;
+};
+
+void update_tutorial_browser_detail(TutorialBrowser& b) {
+    const auto sel = SendMessageW(b.list, LB_GETCURSEL, 0, 0);
+    const TutorialEntry* entry = (sel >= 0 && static_cast<std::size_t>(sel) < b.matches.size()) ? b.matches[sel] : nullptr;
+    if (entry) {
+        SetWindowTextW(b.group_lbl, entry->group.c_str());
+        SetWindowTextW(b.title_lbl, entry->title.c_str());
+        SetWindowTextW(b.summary_lbl, entry->summary.c_str());
+        SetWindowTextW(b.formula_lbl, entry->formula.c_str());
+        SetWindowTextW(b.steps_lbl, format_steps_text(*entry).c_str());
+    } else {
+        SetWindowTextW(b.group_lbl, L"");
+        SetWindowTextW(b.title_lbl, L"Nenhum guia selecionado");
+        SetWindowTextW(b.summary_lbl, L"Ajuste o filtro de categoria ou o termo de busca.");
+        SetWindowTextW(b.formula_lbl, L"");
+        SetWindowTextW(b.steps_lbl, L"");
+    }
+    EnableWindow(b.load_btn, entry != nullptr);
+    EnableWindow(b.test_btn, entry != nullptr);
+}
+
+void filter_tutorial_browser(TutorialBrowser& b) {
+    const auto cat_idx = SendMessageW(b.cat_combo, CB_GETCURSEL, 0, 0);
+    const auto query = trim(read_window_text(b.search));
+    b.matches.clear();
+    std::vector<std::wstring> labels;
+    for (const auto& entry : all_tutorials()) {
+        if (cat_idx > 0 && static_cast<std::uint32_t>(entry.category) != static_cast<std::uint32_t>(cat_idx - 1)) continue;
+        const auto match_str = [&](const std::wstring& hay) {
+            return FindNLSStringEx(LOCALE_NAME_USER_DEFAULT, FIND_FROMSTART | NORM_IGNORECASE | NORM_IGNORENONSPACE,
+                                   hay.c_str(), -1, query.c_str(), -1, nullptr, nullptr, nullptr, 0) >= 0;
+        };
+        if (!query.empty() && !match_str(entry.title) && !match_str(entry.group) && !match_str(entry.summary)) continue;
+        b.matches.push_back(&entry);
+        labels.push_back(entry.title);
+    }
+    listbox_options(b.list, labels);
+    if (!labels.empty()) SendMessageW(b.list, LB_SETCURSEL, 0, 0);
+    ShowWindow(b.empty, labels.empty() ? SW_SHOW : SW_HIDE);
+    update_tutorial_browser_detail(b);
+}
+
+LRESULT CALLBACK tutorial_browser_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
+    constexpr int cat_id = 830, search_id = 831, list_id = 832, load_id = 833, test_id = 834;
+    if (event == WM_NCCREATE) {
+        const auto create = reinterpret_cast<CREATESTRUCTW*>(l);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        enable_rounded_window(hwnd);
+    }
+    auto* b = reinterpret_cast<TutorialBrowser*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!b) return DefWindowProcW(hwnd, event, w, l);
+    if (event == WM_CREATE) {
+        b->card_brush = CreateSolidBrush(rail);
+        const auto add = [&](const wchar_t* kind, const wchar_t* text, DWORD flags, int id, int x, int y, int w0, int h0, HFONT f) {
+            const auto child = control(hwnd, kind, text, flags | WS_VISIBLE, id, f);
+            MoveWindow(child, x, y, w0, h0, TRUE);
+            return child;
+        };
+        add(L"STATIC", L"Categoria", SS_LEFT, 0, 20, 14, 300, 20, b->bold);
+        b->cat_combo = add(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, cat_id, 20, 36, 300, 220, b->font);
+        const std::array cats{L"Todas as categorias", L"Análises estatísticas", L"Ajuste de curvas",
+            L"Gráficos", L"Transformações", L"Utilitários de dados", L"Tipos de tabela", L"Painéis de gráficos"};
+        for (const auto* c : cats) SendMessageW(b->cat_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(c));
+        SendMessageW(b->cat_combo, CB_SETCURSEL, 0, 0);
+        add(L"STATIC", L"Buscar guia", SS_LEFT, 0, 20, 70, 300, 20, b->bold);
+        b->search = add(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, search_id, 20, 92, 300, 28, b->font);
+        SendMessageW(b->search, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(7, 7));
+        b->list = add(L"LISTBOX", L"", WS_BORDER | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                      list_id, 20, 128, 300, 330, b->font);
+        b->empty = add(L"STATIC", L"Nenhum guia encontrado.", SS_LEFT, 0, 30, 140, 280, 24, b->font);
+
+        b->group_lbl = add(L"STATIC", L"", SS_LEFT, 0, 340, 18, 496, 20, b->bold);
+        b->title_lbl = add(L"STATIC", L"", SS_LEFT, 0, 340, 42, 496, 28, b->bold);
+        b->summary_lbl = add(L"STATIC", L"", SS_LEFT, 0, 340, 76, 496, 84, b->font);
+        add(L"STATIC", L"Fórmula / Regra", SS_LEFT, 0, 340, 168, 496, 20, b->bold);
+        b->formula_lbl = add(L"STATIC", L"", SS_LEFT, 0, 350, 198, 476, 44, b->font);
+        add(L"STATIC", L"Passo a passo no Graphium", SS_LEFT, 0, 340, 260, 496, 20, b->bold);
+        b->steps_lbl = add(L"STATIC", L"", SS_LEFT, 0, 340, 284, 496, 174, b->font);
+
+        add(L"BUTTON", L"Fechar", WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, 386, 474, 92, 32, b->font);
+        b->load_btn = add(L"BUTTON", L"Carregar dados de exemplo", WS_TABSTOP | BS_OWNERDRAW, load_id, 488, 474, 198, 32, b->font);
+        b->test_btn = add(L"BUTTON", L"Testar agora", WS_TABSTOP | BS_OWNERDRAW, test_id, 696, 474, 140, 32, b->bold);
+        filter_tutorial_browser(*b);
+        return 0;
+    }
+    if (event == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        const auto dc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        fill(dc, rc, paper);
+        fill_rounded(dc, {340, 192, 836, 248}, rail, rule, 6);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (event == WM_CTLCOLORSTATIC) {
+        const auto dc = reinterpret_cast<HDC>(w);
+        const auto child = reinterpret_cast<HWND>(l);
+        if (child == b->formula_lbl) {
+            SetTextColor(dc, accent);
+            SetBkColor(dc, rail);
+            return reinterpret_cast<LRESULT>(b->card_brush);
+        }
+        SetTextColor(dc, child == b->group_lbl ? accent : ink);
+        SetBkColor(dc, paper);
+        return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
+    }
+    if (event == WM_DRAWITEM) {
+        const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(l);
+        draw_action(item, item.CtlID == test_id ? b->bold : b->font, item.CtlID == test_id);
+        return TRUE;
+    }
+    if (event == WM_COMMAND) {
+        if ((LOWORD(w) == cat_id && HIWORD(w) == CBN_SELCHANGE) ||
+            (LOWORD(w) == search_id && HIWORD(w) == EN_CHANGE)) {
+            filter_tutorial_browser(*b);
+            return 0;
+        }
+        if (LOWORD(w) == list_id && HIWORD(w) == LBN_SELCHANGE) {
+            update_tutorial_browser_detail(*b);
+            return 0;
+        }
+        if (LOWORD(w) == load_id || LOWORD(w) == test_id || (LOWORD(w) == list_id && HIWORD(w) == LBN_DBLCLK)) {
+            const auto sel = SendMessageW(b->list, LB_GETCURSEL, 0, 0);
+            if (sel >= 0 && static_cast<std::size_t>(sel) < b->matches.size()) {
+                b->selected = b->matches[sel];
+                b->test_now = (LOWORD(w) != load_id);
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+        if (LOWORD(w) == IDCANCEL) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+    }
+    if (event == WM_DESTROY) {
+        if (b->card_brush) { DeleteObject(b->card_brush); b->card_brush = nullptr; }
+    }
+    return DefWindowProcW(hwnd, event, w, l);
+}
+
+std::optional<std::pair<const TutorialEntry*, bool>> open_tutorial_browser(HWND owner, HFONT font, HFONT bold) {
+    TutorialBrowser browser{font, bold ? bold : font};
+    RECT ref{};
+    GetWindowRect(owner, &ref);
+    constexpr int width = 872, height = 560;
+    const auto hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, tutorial_browser_class,
+        L"Guias interativos do Graphium", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        (ref.left + ref.right - width) / 2, (ref.top + ref.bottom - height) / 2,
+        width, height, owner, nullptr, GetModuleHandleW(nullptr), &browser);
+    if (!hwnd) throw std::runtime_error("Não foi possível abrir os guias interativos.");
+    run_modal(owner, hwnd, browser.search, [&](MSG& message) {
+        if (message.message != WM_KEYDOWN) return false;
+        if (message.wParam == VK_DOWN && message.hwnd == browser.search && !browser.matches.empty()) {
+            SetFocus(browser.list);
+            return true;
+        }
+        if (message.wParam != VK_RETURN && message.wParam != VK_ESCAPE) return false;
+        SendMessageW(hwnd, WM_COMMAND, message.wParam == VK_RETURN ? 834 : IDCANCEL, 0);
+        return true;
+    });
+    if (!browser.selected) return std::nullopt;
+    return std::pair{browser.selected, browser.test_now};
+}
+
 struct Field {
     std::wstring label, value;
     std::vector<std::wstring> options;
     int lines = 1;
 };
 
+using TutorialResolver = std::function<std::optional<std::pair<TutorialCategory, std::uint32_t>>(const std::vector<HWND>&)>;
+
 struct Form {
     const std::vector<Field>& fields;
     HFONT font;
+    HFONT bold = nullptr;
     std::vector<HWND> inputs;
     std::optional<std::vector<std::wstring>> values;
     std::optional<std::size_t> table_format;
-    HWND preview{}, description{};
+    HWND preview{}, description{}, guide_button{};
+    TutorialResolver tutorial_resolver{};
+    const TutorialEntry* requested_tutorial = nullptr;
 };
 
 void report_row(HWND list, int index, const std::vector<std::wstring>& data);
+
+const TutorialEntry* resolve_form_tutorial(const Form& form) {
+    if (!form.tutorial_resolver) return nullptr;
+    const auto target = form.tutorial_resolver(form.inputs);
+    if (!target) return nullptr;
+    return find_tutorial(target->first, target->second);
+}
 
 void update_table_preview(Form& form) {
     struct Example {
@@ -218,34 +582,12 @@ void update_table_preview(Form& form) {
 
 int extra_field_height(const Field& field) { return (field.lines - 1) * 20; }
 
-template<class KeyHandler>
-void run_modal(HWND owner, HWND window, HWND initial_focus, const KeyHandler& handle_key) {
-    const auto previous_focus = GetFocus();
-    EnableWindow(owner, FALSE);
-    ShowWindow(window, SW_SHOW);
-    if (initial_focus) SetFocus(initial_focus);
-    MSG message{};
-    while (IsWindow(window)) {
-        const auto status = GetMessageW(&message, nullptr, 0, 0);
-        if (status <= 0) {
-            if (!status) PostQuitMessage(static_cast<int>(message.wParam));
-            break;
-        }
-        if (!handle_key(message) && !IsDialogMessageW(window, &message)) {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-    if (IsWindow(window)) DestroyWindow(window);
-    EnableWindow(owner, TRUE);
-    SetActiveWindow(owner);
-    if (IsChild(owner, previous_focus)) SetFocus(previous_focus);
-}
-
 LRESULT CALLBACK form_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
+    constexpr int guide_id = 840;
     if (event == WM_NCCREATE) {
         const auto create = reinterpret_cast<CREATESTRUCTW*>(l);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        enable_rounded_window(hwnd);
     }
     auto* form = reinterpret_cast<Form*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (event == WM_CREATE && form) {
@@ -259,14 +601,14 @@ LRESULT CALLBACK form_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
                 const DWORD edit_style = field.lines > 1 ?
                     ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL : ES_AUTOHSCROLL;
                 input = control(hwnd, L"EDIT", field.value.c_str(), WS_VISIBLE | WS_TABSTOP | edit_style,
-                                800 + i, form->font, WS_EX_CLIENTEDGE);
+                                800 + static_cast<int>(i), form->font, WS_EX_CLIENTEDGE);
             } else {
                 input = control(hwnd, L"COMBOBOX", L"", WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                800 + i, form->font);
+                                800 + static_cast<int>(i), form->font);
                 int selected = 0;
                 for (std::size_t j = 0; j < field.options.size(); ++j) {
                     SendMessageW(input, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(field.options[j].c_str()));
-                    if (field.options[j] == field.value) selected = j;
+                    if (field.options[j] == field.value) selected = static_cast<int>(j);
                 }
                 SendMessageW(input, CB_SETCURSEL, selected, 0);
             }
@@ -287,6 +629,12 @@ LRESULT CALLBACK form_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
             y += 143;
         }
         y += 6;
+        if (form->tutorial_resolver) {
+            form->guide_button = control(hwnd, L"BUTTON", L"? Guia", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                         guide_id, form->font);
+            MoveWindow(form->guide_button, 19, y, 86, 30, TRUE);
+            EnableWindow(form->guide_button, resolve_form_tutorial(*form) != nullptr);
+        }
         const auto cancel = control(hwnd, L"BUTTON", L"Cancelar", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                     IDCANCEL, form->font);
         const auto accept = control(hwnd, L"BUTTON", L"Aplicar", WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
@@ -306,9 +654,23 @@ LRESULT CALLBACK form_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
         SetBkColor(dc, paper);
         return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
     }
-    if (event == WM_COMMAND && form && form->preview && form->table_format && HIWORD(w) == CBN_SELCHANGE &&
-            reinterpret_cast<HWND>(l) == form->inputs[*form->table_format]) {
-        update_table_preview(*form);
+    if (event == WM_COMMAND && form && HIWORD(w) == CBN_SELCHANGE) {
+        if (form->preview && form->table_format && reinterpret_cast<HWND>(l) == form->inputs[*form->table_format]) {
+            update_table_preview(*form);
+        }
+        if (form->guide_button && form->tutorial_resolver) {
+            EnableWindow(form->guide_button, resolve_form_tutorial(*form) != nullptr);
+        }
+        return 0;
+    }
+    if (event == WM_COMMAND && form && LOWORD(w) == guide_id) {
+        if (const auto* entry = resolve_form_tutorial(*form)) {
+            if (show_tutorial_detail(hwnd, form->font, form->bold ? form->bold : form->font, *entry, true)) {
+                form->requested_tutorial = entry;
+                form->values.reset();
+                DestroyWindow(hwnd);
+            }
+        }
         return 0;
     }
     if (event == WM_COMMAND && form && (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL)) {
@@ -325,9 +687,13 @@ LRESULT CALLBACK form_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
 
 std::optional<std::vector<std::wstring>> form(HWND owner, HFONT font, const wchar_t* title,
                                                const std::vector<Field>& fields,
-                                               std::optional<std::size_t> table_format = {}) {
-    Form context{fields, font};
+                                               std::optional<std::size_t> table_format = {},
+                                               HFONT bold = nullptr,
+                                               TutorialResolver tutorial_resolver = {},
+                                               const TutorialEntry** requested_tutorial = nullptr) {
+    Form context{fields, font, bold};
     context.table_format = table_format;
+    context.tutorial_resolver = std::move(tutorial_resolver);
     RECT ref{};
     GetWindowRect(owner, &ref);
     int height = 109;
@@ -350,17 +716,28 @@ std::optional<std::vector<std::wstring>> form(HWND owner, HFONT font, const wcha
         SendMessageW(hwnd, WM_COMMAND, message.wParam == VK_RETURN ? IDOK : IDCANCEL, 0);
         return true;
     });
+    if (requested_tutorial) *requested_tutorial = context.requested_tutorial;
     return context.values;
 }
 
 struct MethodPicker {
     HFONT font;
+    HFONT bold = nullptr;
     const std::vector<Method>& methods;
     std::vector<std::wstring> labels;
     std::vector<std::size_t> matches;
-    HWND query{}, list{}, empty{};
+    HWND query{}, list{}, empty{}, guide_button{};
     std::optional<Method> selected;
+    const TutorialEntry* requested_tutorial = nullptr;
 };
+
+const TutorialEntry* current_method_tutorial(const MethodPicker& picker) {
+    const auto sel = SendMessageW(picker.list, LB_GETCURSEL, 0, 0);
+    if (sel < 0 || static_cast<std::size_t>(sel) >= picker.matches.size()) return nullptr;
+    const Method m = picker.methods[picker.matches[sel]];
+    return find_tutorial(is_fit(m) ? TutorialCategory::curve_fit : TutorialCategory::analysis,
+                         static_cast<std::uint32_t>(m));
+}
 
 void filter_methods(HWND window, MethodPicker& picker) {
     const auto search = trim(read_window_text(picker.query));
@@ -377,13 +754,15 @@ void filter_methods(HWND window, MethodPicker& picker) {
     if (!found.empty()) SendMessageW(picker.list, LB_SETCURSEL, 0, 0);
     EnableWindow(GetDlgItem(window, IDOK), !found.empty());
     ShowWindow(picker.empty, found.empty() ? SW_SHOW : SW_HIDE);
+    if (picker.guide_button) EnableWindow(picker.guide_button, current_method_tutorial(picker) != nullptr);
 }
 
 LRESULT CALLBACK method_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
-    constexpr int search_field = 780, matches_field = 781;
+    constexpr int search_field = 780, matches_field = 781, guide_id = 782;
     if (event == WM_NCCREATE) {
         const auto create = reinterpret_cast<CREATESTRUCTW*>(l);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        enable_rounded_window(hwnd);
     }
     auto* picker = reinterpret_cast<MethodPicker*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!picker) return DefWindowProcW(hwnd, event, w, l);
@@ -399,6 +778,7 @@ LRESULT CALLBACK method_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
         picker->list = add(L"LISTBOX", L"", WS_BORDER | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
                            matches_field, 20, 83, 514, 250);
         picker->empty = add(L"STATIC", L"Nenhum método encontrado.", SS_CENTERIMAGE, 0, 31, 95, 280, 27);
+        picker->guide_button = add(L"BUTTON", L"? Guia", WS_TABSTOP | BS_OWNERDRAW, guide_id, 20, 352, 88, 32);
         add(L"BUTTON", L"Cancelar", WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, 317, 352, 99, 32);
         add(L"BUTTON", L"Continuar", WS_TABSTOP | BS_OWNERDRAW, IDOK, 426, 352, 108, 32);
         filter_methods(hwnd, *picker);
@@ -407,6 +787,20 @@ LRESULT CALLBACK method_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
     if (event == WM_COMMAND) {
         if (LOWORD(w) == search_field && HIWORD(w) == EN_CHANGE && picker->list) {
             filter_methods(hwnd, *picker);
+            return 0;
+        }
+        if (LOWORD(w) == matches_field && HIWORD(w) == LBN_SELCHANGE && picker->guide_button) {
+            EnableWindow(picker->guide_button, current_method_tutorial(*picker) != nullptr);
+            return 0;
+        }
+        if (LOWORD(w) == guide_id) {
+            if (const auto* entry = current_method_tutorial(*picker)) {
+                if (show_tutorial_detail(hwnd, picker->font, picker->bold ? picker->bold : picker->font, *entry, true)) {
+                    picker->requested_tutorial = entry;
+                    picker->selected.reset();
+                    DestroyWindow(hwnd);
+                }
+            }
             return 0;
         }
         if (LOWORD(w) == IDOK || (LOWORD(w) == matches_field && HIWORD(w) == LBN_DBLCLK)) {
@@ -430,8 +824,9 @@ LRESULT CALLBACK method_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
     return DefWindowProcW(hwnd, event, w, l);
 }
 
-std::optional<Method> choose_method(HWND owner, HFONT font, const std::vector<Method>& methods) {
-    MethodPicker picker{font, methods};
+std::optional<Method> choose_method(HWND owner, HFONT font, HFONT bold, const std::vector<Method>& methods,
+                                    const TutorialEntry** requested_tutorial = nullptr) {
+    MethodPicker picker{font, bold, methods};
     for (auto method : methods) picker.labels.push_back(method_label(method));
     RECT reference{};
     GetWindowRect(owner, &reference);
@@ -450,6 +845,7 @@ std::optional<Method> choose_method(HWND owner, HFONT font, const std::vector<Me
         SendMessageW(window, WM_COMMAND, message.wParam == VK_RETURN ? IDOK : IDCANCEL, 0);
         return true;
     });
+    if (requested_tutorial) *requested_tutorial = picker.requested_tutorial;
     return picker.selected;
 }
 
@@ -493,8 +889,9 @@ struct TablePicker {
     HFONT font = nullptr, bold = nullptr;
     std::wstring name;
     TableKind kind = TableKind::column;
-    HWND edit = nullptr, list = nullptr, preview = nullptr, description = nullptr;
+    HWND edit = nullptr, list = nullptr, preview = nullptr, description = nullptr, guide_button = nullptr;
     bool accepted = false;
+    const TutorialEntry* requested_tutorial = nullptr;
 };
 
 void draw_table_preview(HDC dc, RECT rc, HFONT font, HFONT bold, TableKind kind) {
@@ -583,10 +980,11 @@ void draw_table_preview(HDC dc, RECT rc, HFONT font, HFONT bold, TableKind kind)
 }
 
 LRESULT CALLBACK table_picker_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
-    constexpr int name_id = 810, kind_id = 811, preview_id = 812;
+    constexpr int name_id = 810, kind_id = 811, preview_id = 812, guide_id = 813;
     if (event == WM_NCCREATE) {
         const auto create = reinterpret_cast<CREATESTRUCTW*>(l);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        enable_rounded_window(hwnd);
     }
     auto* picker = reinterpret_cast<TablePicker*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!picker) return DefWindowProcW(hwnd, event, w, l);
@@ -609,6 +1007,7 @@ LRESULT CALLBACK table_picker_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
         add(L"STATIC", L"Pré-visualização e aplicação científica", SS_CENTERIMAGE, 0, 246, 78, 374, 21);
         picker->preview = add(L"BUTTON", L"", BS_OWNERDRAW, preview_id, 246, 102, 374, 178);
         picker->description = add(L"STATIC", table_kind_description(picker->kind), 0, 0, 246, 288, 374, 66);
+        picker->guide_button = add(L"BUTTON", L"? Guia", WS_TABSTOP | BS_OWNERDRAW, guide_id, 20, 368, 88, 32);
         add(L"BUTTON", L"Cancelar", WS_TABSTOP | BS_OWNERDRAW, IDCANCEL, 402, 368, 102, 32);
         add(L"BUTTON", L"Criar tabela", WS_TABSTOP | BS_OWNERDRAW, IDOK, 514, 368, 106, 32);
         return 0;
@@ -620,6 +1019,16 @@ LRESULT CALLBACK table_picker_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
                 picker->kind = static_cast<TableKind>(sel);
                 SetWindowTextW(picker->description, table_kind_description(picker->kind));
                 InvalidateRect(picker->preview, nullptr, FALSE);
+            }
+            return 0;
+        }
+        if (LOWORD(w) == guide_id) {
+            if (const auto* entry = find_tutorial(TutorialCategory::table_kind, static_cast<std::uint32_t>(picker->kind))) {
+                if (show_tutorial_detail(hwnd, picker->font, picker->bold, *entry, true)) {
+                    picker->requested_tutorial = entry;
+                    picker->accepted = false;
+                    DestroyWindow(hwnd);
+                }
             }
             return 0;
         }
@@ -647,7 +1056,8 @@ LRESULT CALLBACK table_picker_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
 }
 
 std::optional<std::pair<std::wstring, TableKind>> choose_new_table(HWND owner, HFONT font, HFONT bold,
-                                                                   std::wstring default_name) {
+                                                                   std::wstring default_name,
+                                                                   const TutorialEntry** requested_tutorial = nullptr) {
     TablePicker picker{font, bold, std::move(default_name), TableKind::column};
     RECT ref{};
     GetWindowRect(owner, &ref);
@@ -661,6 +1071,7 @@ std::optional<std::pair<std::wstring, TableKind>> choose_new_table(HWND owner, H
         SendMessageW(window, WM_COMMAND, msg.wParam == VK_RETURN ? IDOK : IDCANCEL, 0);
         return true;
     });
+    if (requested_tutorial) *requested_tutorial = picker.requested_tutorial;
     if (!picker.accepted) return std::nullopt;
     return std::pair{picker.name, picker.kind};
 }
@@ -708,11 +1119,22 @@ void report_row(HWND list, int index, const std::vector<std::wstring>& data) {
 }
 
 struct App {
+    static constexpr UINT_PTR animation_timer_id = 1;
+
     HWND hwnd{}, table_list{}, record_list{}, report{}, canvas{}, brand{}, project_label{}, table_label{},
          status{}, cell_label{}, cell_edit{}, apply_cell{}, create_record{}, change_record{}, remove_record{}, export_record{},
          comparison_view{}, navigation{}, table_section{}, new_table_button{}, import_button{};
     HFONT font{}, bold{}, large{}, display_font{};
     HBRUSH bg{}, sidebar{};
+    HIMAGELIST grid_images{};
+    AppPresets presets = load_presets();
+    AnimationManager animations;
+    bool timer_running = false;
+    int nav_hover_target = -1;
+    const TutorialEntry* pending_tutorial = nullptr;
+    TextRows grid_rows;
+    bool outliers_action = false;
+
     Pane pane = Data;
     Project project = example_project();
     std::filesystem::path path;
@@ -725,6 +1147,9 @@ struct App {
     AnalysisResult result;
     std::optional<Figure> canvas_figure;
     bool show_comparisons = false;
+
+    UiPresetMetrics ui_metrics() const { return ui_preset_metrics(presets.ui); }
+    TablePresetMetrics table_metrics() const { return table_preset_metrics(presets.table); }
 
     Table* table() {
         return table_index >= 0 && static_cast<std::size_t>(table_index) < project.tables.size() ?
@@ -745,6 +1170,77 @@ struct App {
     void require_editable_table() {
         if (table() && table()->transform) throw std::runtime_error("Edite os dados na tabela de origem.");
     }
+    void ensure_animation_timer() {
+        const auto now = GetTickCount64();
+        if (animations.any_active(now)) {
+            if (!timer_running && hwnd) {
+                SetTimer(hwnd, animation_timer_id, animation_frame_ms, nullptr);
+                timer_running = true;
+            }
+        } else if (timer_running && hwnd) {
+            KillTimer(hwnd, animation_timer_id);
+            timer_running = false;
+        }
+    }
+    void start_nav_transition(Pane from_pane, Pane to_pane) {
+        if (from_pane == to_pane) return;
+        const auto now = GetTickCount64();
+        const double from_pos = animations.nav_indicator.active
+            ? animations.nav_indicator.value_at(now)
+            : static_cast<double>(from_pane);
+        animations.start_nav(now, from_pos, static_cast<double>(to_pane),
+                             animations_effective(presets.animations_enabled));
+        ensure_animation_timer();
+    }
+    void set_nav_hover(int hovered) {
+        const auto now = GetTickCount64();
+        const double cur_t = animations.hover_tint.active
+            ? animations.hover_tint.value_at(now)
+            : (nav_hover_target >= 0 ? 1.0 : 0.0);
+        nav_hover_target = hovered;
+        const bool enabled = animations_effective(presets.animations_enabled);
+        if (hovered >= 0) {
+            animations.start_hover(now, animations.hover_item == hovered ? cur_t : 0.0, 1.0, hovered, enabled);
+        } else if (animations.hover_item >= 0) {
+            animations.start_hover(now, cur_t, 0.0, animations.hover_item, enabled);
+        }
+        ensure_animation_timer();
+        if (navigation) InvalidateRect(navigation, nullptr, FALSE);
+    }
+    void start_chart_animation() {
+        animations.start_chart(GetTickCount64(), animations_effective(presets.animations_enabled));
+        ensure_animation_timer();
+    }
+    void start_row_highlight(std::size_t begin_row, std::size_t end_row) {
+        if (end_row <= begin_row) return;
+        animations.start_table_highlight(GetTickCount64(), begin_row, end_row,
+                                         animations_effective(presets.animations_enabled));
+        ensure_animation_timer();
+        if (report && pane == Data) {
+            ListView_RedrawItems(report, static_cast<int>(begin_row), static_cast<int>(end_row - 1));
+        }
+    }
+    void switch_pane(Pane next_pane, std::uint32_t next_record = 0) {
+        const auto previous = pane;
+        pane = next_pane;
+        record_id = next_record;
+        start_nav_transition(previous, next_pane);
+        if (next_pane == Graphs || next_pane == Layouts) start_chart_animation();
+    }
+    void apply_table_preset();
+    void apply_ui_preset();
+    void load_tutorial_entry(const TutorialEntry& entry, bool test_now);
+    bool apply_pending_tutorial(bool test_now = true);
+    void open_tutorials();
+    void configure_presets();
+    void generate_clean_outliers_table();
+    void utility_transpose();
+    void utility_sort();
+    void utility_reverse();
+    void utility_prune();
+    void utility_remove_baseline();
+    void utility_create_series();
+
     void handle(int id);
     void initialize();
     void resize();
@@ -758,7 +1254,7 @@ struct App {
     void set_project(Project next, std::filesystem::path file = {});
     void update_cell();
     void apply();
-    void clipboard(bool write);
+    void clipboard(bool write, bool transpose = false);
     void configure_table(bool editing);
     void configure_column(bool editing);
     void configure_transform(bool editing);
@@ -790,7 +1286,15 @@ LRESULT CALLBACK canvas_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
                 if (!cached || cached->width != size.right || cached->height != size.bottom) {
                     cached = app->figure(size.right, size.bottom);
                 }
-                paint_figure(dc, *cached);
+                const auto now = GetTickCount64();
+                const double progress = app->animations.chart_reveal.active
+                    ? app->animations.chart_reveal.progress_at(now)
+                    : 1.0;
+                if (progress < 1.0) {
+                    paint_figure(dc, animate_figure(*cached, progress));
+                } else {
+                    paint_figure(dc, *cached);
+                }
             }
             else FillRect(dc, &size, reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
         } catch (...) {
@@ -803,24 +1307,101 @@ LRESULT CALLBACK canvas_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
 }
 
 LRESULT CALLBACK navigation_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref) {
-    const auto* app = reinterpret_cast<App*>(ref);
+    auto* app = reinterpret_cast<App*>(ref);
     if (event == WM_ERASEBKGND) return 1;
+    if (event == WM_MOUSEMOVE && app) {
+        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+        TCHITTESTINFO hit{};
+        hit.pt = {static_cast<LONG>(static_cast<short>(LOWORD(l))),
+                  static_cast<LONG>(static_cast<short>(HIWORD(l)))};
+        const int hovered = TabCtrl_HitTest(hwnd, &hit);
+        if (hovered != app->nav_hover_target) app->set_nav_hover(hovered);
+        return 0;
+    }
+    if (event == WM_MOUSELEAVE && app) {
+        if (app->nav_hover_target != -1) app->set_nav_hover(-1);
+        return 0;
+    }
     if (event == WM_PAINT) {
         PAINTSTRUCT paint{};
         const auto dc = BeginPaint(hwnd, &paint);
-        RECT bounds{};
-        GetClientRect(hwnd, &bounds);
-        fill(dc, bounds, paper);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const int w0 = client.right - client.left;
+        const int h0 = client.bottom - client.top;
+        HDC target_dc = dc;
+        HDC mem_dc = nullptr;
+        HBITMAP mem_bmp = nullptr;
+        HGDIOBJ old_bmp = nullptr;
+        if (w0 > 0 && h0 > 0) {
+            mem_dc = CreateCompatibleDC(dc);
+            if (mem_dc) {
+                mem_bmp = CreateCompatibleBitmap(dc, w0, h0);
+                if (mem_bmp) {
+                    old_bmp = SelectObject(mem_dc, mem_bmp);
+                    target_dc = mem_dc;
+                } else {
+                    DeleteDC(mem_dc);
+                    mem_dc = nullptr;
+                }
+            }
+        }
+        fill(target_dc, client, paper);
         const auto count = TabCtrl_GetItemCount(hwnd);
+        const auto now = GetTickCount64();
+        const int active_tab = TabCtrl_GetCurSel(hwnd);
+        const double hover_t = app && app->animations.hover_tint.active
+            ? app->animations.hover_tint.value_at(now)
+            : (app && app->nav_hover_target >= 0 ? 1.0 : 0.0);
+        const int hover_id = app ? app->animations.hover_item : -1;
+        std::vector<RECT> tab_rects(static_cast<std::size_t>(std::max(0, count)));
+        static const std::array labels{L"Dados", L"Resultados", L"Gráficos", L"Painéis"};
         for (int i = 0; i < count; ++i) {
+            RECT bounds{};
             if (!TabCtrl_GetItemRect(hwnd, i, &bounds)) continue;
-            DRAWITEMSTRUCT item{};
-            item.hwndItem = hwnd;
-            item.itemID = static_cast<UINT>(i);
-            item.itemState = TabCtrl_GetCurFocus(hwnd) == i ? ODS_FOCUS : 0;
-            item.hDC = dc;
-            item.rcItem = bounds;
-            app->draw_control(item);
+            tab_rects[i] = bounds;
+            if (app) {
+                const bool selected = active_tab == i;
+                const COLORREF bg_color = selected
+                    ? active_fill
+                    : (hover_id == i && hover_t > 0.0 ? blend_color(paper, active_fill, hover_t * 0.65) : paper);
+                const COLORREF fg_color = selected
+                    ? accent
+                    : (hover_id == i && hover_t > 0.2 ? blend_color(muted, ink, hover_t) : muted);
+                fill(target_dc, bounds, bg_color);
+                fill(target_dc, {bounds.left, bounds.bottom - 1, bounds.right, bounds.bottom}, rule);
+                if (i < static_cast<int>(labels.size())) {
+                    draw_label(target_dc, bounds, labels[i], selected ? app->bold : app->font, fg_color, DT_CENTER);
+                }
+                if (TabCtrl_GetCurFocus(hwnd) == i && GetFocus() == hwnd) {
+                    RECT focus = bounds;
+                    InflateRect(&focus, -5, -5);
+                    DrawFocusRect(target_dc, &focus);
+                }
+            }
+        }
+        if (count > 0 && active_tab >= 0 && active_tab < count) {
+            double pos = static_cast<double>(active_tab);
+            if (app && app->animations.nav_indicator.active) {
+                pos = app->animations.nav_indicator.value_at(now);
+            }
+            pos = std::clamp(pos, 0.0, static_cast<double>(count - 1));
+            const int lo = static_cast<int>(std::floor(pos));
+            const int hi = std::min(count - 1, lo + 1);
+            const double frac = pos - lo;
+            const RECT& rl = tab_rects[lo];
+            const RECT& rh = tab_rects[hi];
+            const int ind_left = static_cast<int>(std::lround(std::lerp(static_cast<double>(rl.left), static_cast<double>(rh.left), frac)));
+            const int ind_right = static_cast<int>(std::lround(std::lerp(static_cast<double>(rl.right), static_cast<double>(rh.right), frac)));
+            const int ind_bottom = std::max(rl.bottom, rh.bottom);
+            fill(target_dc, {ind_left, ind_bottom - 3, ind_right, ind_bottom}, accent);
+        }
+        if (mem_dc) {
+            BitBlt(dc, 0, 0, w0, h0, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(mem_bmp);
+            DeleteDC(mem_dc);
         }
         EndPaint(hwnd, &paint);
         return 0;
@@ -831,15 +1412,57 @@ LRESULT CALLBACK navigation_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l, UINT
     return result;
 }
 
+void App::apply_table_preset() {
+    if (!report) return;
+    const auto tm = table_metrics();
+    HIMAGELIST next_img = ImageList_Create(1, tm.grid_row_height, ILC_COLOR, 1, 1);
+    if (next_img) {
+        ListView_SetImageList(report, next_img, LVSIL_SMALL);
+        if (grid_images) ImageList_Destroy(grid_images);
+        grid_images = next_img;
+    }
+    const DWORD grid_flag = tm.vertical_gridlines ? LVS_EX_GRIDLINES : 0u;
+    ListView_SetExtendedListViewStyleEx(report, LVS_EX_GRIDLINES, grid_flag);
+    InvalidateRect(report, nullptr, TRUE);
+}
+
+void App::apply_ui_preset() {
+    const auto um = ui_metrics();
+    const auto next_font = CreateFontW(-um.font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, um.font_face.data());
+    const auto next_bold = CreateFontW(-um.font_px, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, um.font_face.data());
+    if (next_font && next_bold) {
+        for (HWND child : {project_label, table_list, report, record_list, status, cell_label, cell_edit,
+                           apply_cell, create_record, change_record, remove_record, export_record,
+                           comparison_view, navigation, new_table_button, import_button}) {
+            if (child) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(next_font), FALSE);
+        }
+        if (table_section) SendMessageW(table_section, WM_SETFONT, reinterpret_cast<WPARAM>(next_bold), FALSE);
+        if (font) DeleteObject(font);
+        if (bold) DeleteObject(bold);
+        font = next_font;
+        bold = next_bold;
+    } else {
+        if (next_font) DeleteObject(next_font);
+        if (next_bold) DeleteObject(next_bold);
+    }
+    if (table_list) SendMessageW(table_list, LB_SETITEMHEIGHT, 0, um.sidebar_row_height);
+    apply_table_preset();
+    resize();
+    InvalidateRect(hwnd, nullptr, TRUE);
+}
+
 void App::initialize() {
-    font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    bold = CreateFontW(-15, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    const auto um = ui_metrics();
+    font = CreateFontW(-um.font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, um.font_face.data());
+    bold = CreateFontW(-um.font_px, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, um.font_face.data());
     large = CreateFontW(-24, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, um.font_face.data());
     display_font = CreateFontW(-32, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, um.font_face.data());
     bg = CreateSolidBrush(paper);
     sidebar = CreateSolidBrush(rail);
     brand = control(hwnd, L"STATIC", L"Graphium", WS_VISIBLE, 0, large);
@@ -848,12 +1471,13 @@ void App::initialize() {
     table_label = control(hwnd, L"STATIC", L"", WS_VISIBLE | SS_ENDELLIPSIS, 0, display_font);
     table_list = control(hwnd, L"LISTBOX", L"", WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY |
                          LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, tables_control, font);
-    SendMessageW(table_list, LB_SETITEMHEIGHT, 0, 34);
-    report = control(hwnd, WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL,
+    SendMessageW(table_list, LB_SETITEMHEIGHT, 0, um.sidebar_row_height);
+    report = control(hwnd, WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | LVS_OWNERDATA,
                      grid_control, font);
     ListView_SetExtendedListViewStyle(report, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
-    ListView_SetBkColor(report, RGB(255, 255, 255));
-    ListView_SetTextBkColor(report, RGB(255, 255, 255));
+    ListView_SetBkColor(report, paper);
+    ListView_SetTextBkColor(report, paper);
+    apply_table_preset();
     canvas = control(hwnd, canvas_class, L"", 0, 0, font);
     record_list = control(hwnd, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, records_control, font);
     status = control(hwnd, L"STATIC", L"", WS_VISIBLE | SS_ENDELLIPSIS, 0, font);
@@ -884,32 +1508,55 @@ void App::initialize() {
     }
     TabCtrl_SetCurSel(navigation, Data);
     const auto root = CreateMenu();
-    const auto file = CreatePopupMenu(), edit = CreatePopupMenu(), data = CreatePopupMenu(), view = CreatePopupMenu();
+    const auto file = CreatePopupMenu(), edit = CreatePopupMenu(), data = CreatePopupMenu(),
+               analyses_menu = CreatePopupMenu(), view_menu = CreatePopupMenu(), help_menu = CreatePopupMenu();
     const auto add = [](HMENU menu, int command, const wchar_t* text) { AppendMenuW(menu, MF_STRING, command, text); };
     add(file, new_project, L"Novo projeto\tCtrl+N"); add(file, open_project, L"Abrir projeto…\tCtrl+O");
     add(file, save, L"Salvar\tCtrl+S"); add(file, save_as, L"Salvar como…"); add(file, import_file, L"Importar dados…\tCtrl+I");
-    add(file, export_pzfx, L"Exportar projeto Prism (.pzfx)…");
-    add(file, execute_script, L"Executar script de lote…");
+    add(file, export_pzfx, L"Exportar projeto XML (.pzfx)…");
+    add(file, execute_script, L"Executar script de lote (.pzc)…");
     add(file, example, L"Abrir exemplo"); add(file, quit, L"Sair");
     add(edit, undo, L"Desfazer\tCtrl+Z"); add(edit, redo, L"Refazer\tCtrl+Y");
     add(edit, copy_cells, L"Copiar seleção\tCtrl+C"); add(edit, paste_cells, L"Colar células\tCtrl+V");
+    add(edit, paste_transpose, L"Colar transposto");
     add(data, add_table, L"Nova tabela…"); add(data, rename_table, L"Propriedades da tabela…");
     add(data, duplicate_table, L"Duplicar tabela"); add(data, duplicate_family, L"Duplicar tabela e vínculos");
     add(data, delete_table, L"Excluir tabela"); add(data, add_column, L"Nova coluna…");
     add(data, edit_column, L"Propriedades da coluna…"); add(data, delete_column, L"Excluir coluna");
     add(data, delete_row, L"Excluir linha"); add(data, exclude_cell, L"Incluir ou excluir célula dos cálculos");
+    AppendMenuW(data, MF_SEPARATOR, 0, nullptr);
     add(data, transform_table, L"Transformar ou normalizar…");
     add(data, edit_transform, L"Editar transformação…");
     add(data, simulate_data, L"Simular valores de Y…");
+    AppendMenuW(data, MF_SEPARATOR, 0, nullptr);
+    add(data, util_transpose, L"Transpor tabela…");
+    add(data, util_sort, L"Ordenar linhas…");
+    add(data, util_reverse, L"Inverter ordem das linhas");
+    add(data, util_prune, L"Podar/reduzir linhas…");
+    add(data, util_remove_baseline, L"Remover linha de base…");
+    add(data, util_create_series, L"Criar série X…");
+    AppendMenuW(data, MF_SEPARATOR, 0, nullptr);
     add(data, export_csv, L"Exportar dados ou resultado…");
-    add(view, add_analysis, L"Nova análise…"); add(view, add_graph, L"Novo gráfico…");
-    add(view, regenerate_data, L"Regenerar simulação");
-    add(view, add_layout, L"Novo painel…"); add(view, export_figure, L"Exportar figura…");
+    add(analyses_menu, add_analysis, L"Nova análise…");
+    add(analyses_menu, clean_outliers, L"Gerar tabela limpa (sem outliers)");
+    add(analyses_menu, add_graph, L"Novo gráfico…");
+    add(analyses_menu, regenerate_data, L"Regenerar simulação");
+    add(analyses_menu, add_layout, L"Novo painel…"); add(analyses_menu, export_figure, L"Exportar figura…");
+    add(view_menu, view_data, L"Dados");
+    add(view_menu, view_results, L"Resultados");
+    add(view_menu, view_graphs, L"Gráficos");
+    add(view_menu, view_layouts, L"Painéis");
+    AppendMenuW(view_menu, MF_SEPARATOR, 0, nullptr);
+    add(view_menu, customize_presets, L"Personalizar predefinições…");
+    add(help_menu, show_tutorials, L"Guias interativos…\tF1");
+    AppendMenuW(help_menu, MF_SEPARATOR, 0, nullptr);
+    add(help_menu, about, L"Sobre");
     AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(file), L"Arquivo");
     AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(edit), L"Editar");
     AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(data), L"Tabela");
-    AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(view), L"Análises e figuras");
-    add(root, about, L"Sobre");
+    AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(analyses_menu), L"Análises e figuras");
+    AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(view_menu), L"Visualização");
+    AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(help_menu), L"Ajuda");
     SetMenu(hwnd, root);
     refresh_table_list();
     refresh();
@@ -918,18 +1565,24 @@ void App::initialize() {
 void App::resize() {
     RECT area{};
     GetClientRect(hwnd, &area);
-    const LONG left = rail_width + 24, right = area.right - 24, body = right - left;
+    const LONG rw = ui_metrics().rail_width;
+    const LONG left = rw + 24, right = area.right - 24, body = right - left;
     if (body <= 10) return;
     const auto mv = [](HWND h, int x, int y, int a, int b) { MoveWindow(h, x, y, std::max(1, a), std::max(1, b), TRUE); };
-    mv(brand, 18, 22, rail_width - 36, 31);
-    mv(project_label, 18, 58, rail_width - 36, 24);
-    mv(new_table_button, 18, 98, 100, 31);
-    mv(import_button, 126, 98, 80, 31);
-    mv(table_section, 18, 153, rail_width - 36, 25);
-    mv(table_list, 8, 186, rail_width - 16, area.bottom - 208);
+    mv(brand, 18, 22, rw - 36, 31);
+    mv(project_label, 18, 58, rw - 36, 24);
+    const int btn_gap = 8;
+    const int side_inner = rw - 36;
+    const int btn1_w = (side_inner - btn_gap) * 56 / 100;
+    const int btn2_w = side_inner - btn_gap - btn1_w;
+    mv(new_table_button, 18, 98, btn1_w, 31);
+    mv(import_button, 18 + btn1_w + btn_gap, 98, btn2_w, 31);
+    mv(table_section, 18, 153, rw - 36, 25);
+    mv(table_list, 8, 186, rw - 16, area.bottom - 208);
     mv(table_label, left, 23, body, 49);
     mv(navigation, left, 81, 456, 39);
-    mv(comparison_view, right - 141, 82, 141, 33);
+    const int comp_w = outliers_action ? std::min<int>(240, std::max<int>(141, body - 468)) : 141;
+    mv(comparison_view, right - comp_w, 82, comp_w, 33);
     mv(cell_label, left, 139, 157, 25);
     mv(cell_edit, left + 165, 134, body - 293, 32);
     mv(apply_cell, right - 120, 134, 120, 32);
@@ -945,10 +1598,10 @@ void App::resize() {
 }
 
 void App::headers(const std::vector<std::wstring>& labels, const TextRows* rows) {
-    ListView_DeleteAllItems(report);
+    ListView_SetItemCountEx(report, 0, LVSICF_NOINVALIDATEALL);
     while (ListView_DeleteColumn(report, 0)) {}
     const auto* data = pane == Data ? table() : nullptr;
-    const auto dc = GetDC(report);
+    DcGuard dc(report);
     const auto previous_font = SelectObject(dc, font);
     const auto measured = [&](std::wstring_view text) {
         SIZE extent{};
@@ -977,15 +1630,15 @@ void App::headers(const std::vector<std::wstring>& labels, const TextRows* rows)
         const auto minimum = data ? 100 : i == 0 ? 152 : numeric ? 96 : 102;
         col.cx = data && i == 0 ? 52 : std::clamp(width + 25, minimum, 270);
         col.pszText = const_cast<wchar_t*>(labels[i].c_str());
-        col.iSubItem = i;
+        col.iSubItem = static_cast<int>(i);
         ListView_InsertColumn(report, static_cast<int>(i), &col);
     }
     SelectObject(dc, previous_font);
-    ReleaseDC(report, dc);
 }
 
 void App::draw_control(const DRAWITEMSTRUCT& item) const {
     auto bounds = item.rcItem;
+    const int radius = ui_metrics().corner_radius;
     if (item.hwndItem == table_list) {
         fill(item.hDC, bounds, rail);
         if (item.itemID >= project.tables.size()) return;
@@ -993,7 +1646,7 @@ void App::draw_control(const DRAWITEMSTRUCT& item) const {
         if (selected) {
             auto pill = bounds;
             InflateRect(&pill, -2, -2);
-            fill_rounded(item.hDC, pill, active_fill, active_fill, 6);
+            fill_rounded(item.hDC, pill, active_fill, active_fill, radius);
             fill(item.hDC, {pill.left, pill.top + 4, pill.left + 3, pill.bottom - 4}, accent);
         }
         auto label = bounds;
@@ -1022,7 +1675,7 @@ void App::draw_control(const DRAWITEMSTRUCT& item) const {
         return;
     }
     const bool primary = item.hwndItem == new_table_button || item.hwndItem == apply_cell || item.hwndItem == create_record;
-    draw_action(item, primary ? bold : font, primary);
+    draw_action(item, primary ? bold : font, primary, radius);
 }
 
 LRESULT App::draw_grid(NMLVCUSTOMDRAW& item) const {
@@ -1030,18 +1683,31 @@ LRESULT App::draw_grid(NMLVCUSTOMDRAW& item) const {
     if (stage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
     if (stage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
     const auto index = item.nmcd.dwItemSpec;
+    const auto tm = table_metrics();
     if (stage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
-        item.clrText = pane == Data && item.iSubItem == 0 ? muted : ink;
-        item.clrTextBk = index % 2 == 0 ? paper : rail;
+        item.clrText = pane == Data && item.iSubItem == 0 ? muted : tm.ink;
+        COLORREF row_bg = tm.zebra ? (index % 2 == 0 ? tm.paper : tm.odd_row) : tm.paper;
+        if (pane == Data && animations.table_highlight.active &&
+            index >= animations.highlight_row_begin && index < animations.highlight_row_end) {
+            const double t = animations.table_highlight.value_at(GetTickCount64());
+            row_bg = blend_color(row_bg, tm.active_tint, t);
+        }
+        item.clrTextBk = row_bg;
         if (pane == Data && index == row && item.iSubItem == static_cast<int>(col + 1)) {
-            item.clrText = accent;
-            item.clrTextBk = active_fill;
+            item.clrText = tm.accent;
+            item.clrTextBk = tm.active_tint;
         }
     }
-    if (stage == CDDS_ITEMPOSTPAINT && pane == Data && index == row) {
-        RECT cell{};
-        if (ListView_GetSubItemRect(report, static_cast<int>(row), static_cast<int>(col + 1), LVIR_BOUNDS, &cell)) {
-            outline(item.nmcd.hdc, cell, accent);
+    if (stage == CDDS_ITEMPOSTPAINT) {
+        if (!tm.vertical_gridlines && tm.horizontal_gridlines) {
+            const RECT r = item.nmcd.rc;
+            fill(item.nmcd.hdc, {r.left, r.bottom - 1, r.right, r.bottom}, tm.rule);
+        }
+        if (pane == Data && index == row) {
+            RECT cell{};
+            if (ListView_GetSubItemRect(report, static_cast<int>(row), static_cast<int>(col + 1), LVIR_BOUNDS, &cell)) {
+                outline(item.nmcd.hdc, cell, tm.accent);
+            }
         }
     }
     return CDRF_DODEFAULT;
@@ -1060,6 +1726,10 @@ void App::refresh_table_list() {
 void App::refresh() {
     canvas_figure.reset();
     refreshing = true;
+    struct RefreshReset {
+        bool& flag;
+        ~RefreshReset() { flag = false; }
+    } reset_guard{refreshing};
     if (refresh_linked) {
         project.refresh_transforms();
         refresh_linked = false;
@@ -1075,68 +1745,71 @@ void App::refresh() {
     for (auto h : {record_list, create_record, change_record, remove_record, export_record}) {
         ShowWindow(h, pane != Data ? SW_SHOW : SW_HIDE);
     }
-    if (pane != Results) ShowWindow(comparison_view, SW_HIDE);
+    if (pane != Results) {
+        outliers_action = false;
+        ShowWindow(comparison_view, SW_HIDE);
+    }
     ShowWindow(report, pane == Data || pane == Results ? SW_SHOW : SW_HIDE);
     ShowWindow(canvas, pane == Graphs || pane == Layouts ? SW_SHOW : SW_HIDE);
     TabCtrl_SetCurSel(navigation, pane);
     InvalidateRect(navigation, nullptr, FALSE);
-    SendMessageW(report, WM_SETREDRAW, FALSE, 0);
-    if (pane == Data) {
-        std::vector<std::wstring> labels{L"#"};
-        if (current) for (const auto& c : current->columns) {
-            labels.push_back((c.role == Role::x ? L"X · " :
-                              c.role == Role::auxiliary ? L"· " : L"") + c.name);
-        }
-        headers(labels);
-        if (current) {
-            for (std::size_t r = 0; r < std::max<std::size_t>(14, current->rows.size() + 3); ++r) {
-                std::vector<std::wstring> values{std::to_wstring(r + 1)};
-                for (std::size_t c = 0; c < current->columns.size(); ++c) {
-                    const auto& cell = current->at(r, c);
-                    values.push_back((cell.excluded ? L"× " : L"") + cell.text);
-                }
-                report_row(report, r, values);
+    {
+        RedrawGuard redraw(report);
+        if (pane == Data) {
+            grid_rows.clear();
+            std::vector<std::wstring> labels{L"#"};
+            if (current) for (const auto& c : current->columns) {
+                labels.push_back((c.role == Role::x ? L"X · " :
+                                  c.role == Role::auxiliary ? L"· " : L"") + c.name);
             }
-            row = std::min(row, static_cast<std::size_t>(ListView_GetItemCount(report) - 1));
-            ListView_SetItemState(report, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-            ListView_EnsureVisible(report, row, FALSE);
-            update_cell();
+            headers(labels);
+            if (current) {
+                const std::size_t total_rows = std::max<std::size_t>(14, current->rows.size() + 3);
+                ListView_SetItemCountEx(report, static_cast<int>(total_rows), LVSICF_NOINVALIDATEALL);
+                const int count = ListView_GetItemCount(report);
+                if (count > 0) {
+                    row = std::min(row, static_cast<std::size_t>(count - 1));
+                    ListView_SetItemState(report, static_cast<int>(row), LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                    ListView_EnsureVisible(report, static_cast<int>(row), FALSE);
+                }
+                update_cell();
+            } else {
+                ListView_SetItemCountEx(report, 0, LVSICF_NOINVALIDATEALL);
+                set_status(L"Use Tabela → Nova tabela, ou Arquivo → Importar dados.");
+            }
         } else {
-            set_status(L"Use Tabela → Nova tabela, ou Arquivo → Importar dados.");
+            SendMessageW(record_list, CB_RESETCONTENT, 0, 0);
+            record_ids.clear();
+            const auto append = [&](std::uint32_t id, const std::wstring& title) {
+                record_ids.push_back(id);
+                SendMessageW(record_list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(title.c_str()));
+            };
+            if (pane == Results && current) for (const auto& a : project.analyses) if (a.table == current->id) append(a.id, a.title);
+            if (pane == Graphs && current) for (const auto& g : project.graphs) if (g.table == current->id) append(g.id, g.title);
+            if (pane == Layouts) for (const auto& l : project.layouts) append(l.id, l.title);
+            const auto found = std::find(record_ids.begin(), record_ids.end(), record_id);
+            if (found == record_ids.end()) record_id = record_ids.empty() ? 0 : record_ids.front();
+            if (record_id) SendMessageW(record_list, CB_SETCURSEL,
+                std::find(record_ids.begin(), record_ids.end(), record_id) - record_ids.begin(), 0);
+            EnableWindow(change_record, record_id != 0);
+            EnableWindow(remove_record, record_id != 0);
+            EnableWindow(export_record, record_id != 0);
+            EnableWindow(create_record, current || pane == Layouts);
+            SetWindowLongPtrW(create_record, GWLP_ID, pane == Results ? add_analysis : pane == Graphs ? add_graph : add_layout);
+            SetWindowTextW(create_record, pane == Results ? L"Nova análise" : pane == Graphs ? L"Novo gráfico" : L"Novo painel");
+            SetWindowLongPtrW(export_record, GWLP_ID, pane == Results ? export_csv : export_figure);
+            select_record();
         }
-    } else {
-        SendMessageW(record_list, CB_RESETCONTENT, 0, 0);
-        record_ids.clear();
-        const auto append = [&](std::uint32_t id, const std::wstring& title) {
-            record_ids.push_back(id);
-            SendMessageW(record_list, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(title.c_str()));
-        };
-        if (pane == Results && current) for (const auto& a : project.analyses) if (a.table == current->id) append(a.id, a.title);
-        if (pane == Graphs && current) for (const auto& g : project.graphs) if (g.table == current->id) append(g.id, g.title);
-        if (pane == Layouts) for (const auto& l : project.layouts) append(l.id, l.title);
-        const auto found = std::find(record_ids.begin(), record_ids.end(), record_id);
-        if (found == record_ids.end()) record_id = record_ids.empty() ? 0 : record_ids.front();
-        if (record_id) SendMessageW(record_list, CB_SETCURSEL,
-            std::find(record_ids.begin(), record_ids.end(), record_id) - record_ids.begin(), 0);
-        EnableWindow(change_record, record_id != 0);
-        EnableWindow(remove_record, record_id != 0);
-        EnableWindow(export_record, record_id != 0);
-        EnableWindow(create_record, current || pane == Layouts);
-        SetWindowLongPtrW(create_record, GWLP_ID, pane == Results ? add_analysis : pane == Graphs ? add_graph : add_layout);
-        SetWindowTextW(create_record, pane == Results ? L"Nova análise" : pane == Graphs ? L"Novo gráfico" : L"Novo painel");
-        SetWindowLongPtrW(export_record, GWLP_ID, pane == Results ? export_csv : export_figure);
-        select_record();
     }
-    SendMessageW(report, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(report, nullptr, TRUE);
     InvalidateRect(canvas, nullptr, TRUE);
-    refreshing = false;
 }
 
 void App::select_record() {
     canvas_figure.reset();
     result = {};
+    grid_rows.clear();
     show_comparisons = false;
+    outliers_action = false;
     ShowWindow(comparison_view, SW_HIDE);
     if (pane == Results) {
         if (const auto* analysis = project.find_analysis(record_id)) {
@@ -1159,14 +1832,26 @@ void App::select_record() {
 }
 
 void App::show_analysis(const Analysis& analysis) {
-    ShowWindow(comparison_view, result.comparisons ? SW_SHOW : SW_HIDE);
-    const auto target = result.comparisons && !result.comparisons->action_label.empty() ?
-                        result.comparisons->action_label.c_str() : L"Comparações";
-    SetWindowTextW(comparison_view, show_comparisons ? L"Resultado completo" : target);
+    RedrawGuard redraw(report);
+    const bool is_outliers = analysis.method == static_cast<unsigned>(Method::identify_outliers);
+    outliers_action = is_outliers && !result.comparisons;
+    const bool show_btn = result.comparisons.has_value() || outliers_action;
+    ShowWindow(comparison_view, show_btn ? SW_SHOW : SW_HIDE);
+    SetWindowLongPtrW(comparison_view, GWLP_ID, outliers_action ? clean_outliers : toggle_comparisons);
+    if (outliers_action) {
+        SetWindowTextW(comparison_view, L"Gerar tabela limpa (sem outliers)");
+    } else {
+        const auto target = result.comparisons && !result.comparisons->action_label.empty() ?
+                            result.comparisons->action_label.c_str() : L"Comparações";
+        SetWindowTextW(comparison_view, show_comparisons ? L"Resultado completo" : target);
+    }
+    resize();
     const auto* comparisons = show_comparisons && result.comparisons ? &*result.comparisons : nullptr;
     const auto& rows = comparisons ? comparisons->rows : result.rows;
-    headers(comparisons ? comparisons->headings : result.headings, &rows);
-    for (std::size_t i = 0; i < rows.size(); ++i) report_row(report, i, rows[i]);
+    grid_rows = rows;
+    headers(comparisons ? comparisons->headings : result.headings, &grid_rows);
+    ListView_SetItemCountEx(report, static_cast<int>(grid_rows.size()), LVSICF_NOINVALIDATEALL);
+    if (!grid_rows.empty()) ListView_EnsureVisible(report, 0, FALSE);
     const auto& note = comparisons ? comparisons->note : result.note;
     set_status(note.empty() ? method_label(static_cast<Method>(analysis.method)) : note);
 }
@@ -1179,7 +1864,7 @@ void App::set_project(Project next, std::filesystem::path file) {
     record_id = 0;
     table_index = 0;
     row = col = 0;
-    pane = Data;
+    switch_pane(Data, 0);
     history.clear();
     future.clear();
     refresh_table_list();
@@ -1211,12 +1896,14 @@ void App::apply() {
     cell.text = std::move(value);
     if (cell.text.empty()) cell.excluded = false;
     refresh();
+    start_row_highlight(row, row + 1);
 }
 
-void App::clipboard(bool write) {
+void App::clipboard(bool write, bool transpose) {
     if (pane != Data || !table()) return;
     if (!write) require_editable_table();
-    if (!OpenClipboard(hwnd)) throw std::runtime_error("A área de transferência está ocupada.");
+    ClipboardGuard clip(hwnd);
+    if (!clip.open) throw std::runtime_error("A área de transferência está ocupada.");
     if (write) {
         const auto selected = table()->at(row, col).text;
         const auto size = (selected.size() + 1) * sizeof(wchar_t);
@@ -1229,7 +1916,6 @@ void App::clipboard(bool write) {
                 if (!SetClipboardData(CF_UNICODETEXT, memory)) GlobalFree(memory);
             } else GlobalFree(memory);
         }
-        CloseClipboard();
         return;
     }
     std::wstring paste;
@@ -1239,23 +1925,311 @@ void App::clipboard(bool write) {
             GlobalUnlock(memory);
         }
     }
-    CloseClipboard();
     if (paste.empty()) return;
     const auto rows = parse_delimited(paste, L'\t');
     std::size_t columns = 0;
     for (const auto& line : rows) columns = std::max(columns, line.size());
-    if (columns + col > 4096 || rows.size() + row > 2'000'000) throw std::runtime_error("Seleção grande demais.");
-    checkpoint(true);
+    const std::size_t write_rows = transpose ? columns : rows.size();
+    const std::size_t write_cols = transpose ? rows.size() : columns;
+    if (write_cols == 0 || write_rows == 0) return;
     auto* t = table();
-    while (t->columns.size() < col + columns) t->add_column({L"Coluna " + std::to_wstring(t->columns.size() + 1)});
+    if (write_cols > 4096 || col > 4096 - write_cols ||
+        write_rows > 2'000'000 || row > 2'000'000 - write_rows) {
+        throw std::runtime_error("Seleção grande demais.");
+    }
+    const std::size_t total_cols = std::max(t->columns.size(), write_cols + col);
+    const std::size_t total_rows = std::max(t->rows.size(), write_rows + row);
+    if (total_cols > 4096 || total_rows > 2'000'000 / std::max<std::size_t>(1, total_cols)) {
+        throw std::runtime_error("Seleção grande demais.");
+    }
+    checkpoint(true);
+    while (t->columns.size() < col + write_cols) t->add_column({L"Coluna " + std::to_wstring(t->columns.size() + 1)});
     for (std::size_t r = 0; r < rows.size(); ++r) for (std::size_t c = 0; c < rows[r].size(); ++c) {
-        t->edit(row + r, col + c) = {rows[r][c], false};
+        const std::size_t dst_r = row + (transpose ? c : r);
+        const std::size_t dst_c = col + (transpose ? r : c);
+        t->edit(dst_r, dst_c) = {rows[r][c], false};
     }
     refresh();
+    start_row_highlight(row, std::min(row + write_rows, row + 50));
+}
+
+void App::load_tutorial_entry(const TutorialEntry& entry, bool test_now) {
+    checkpoint(false);
+    const auto tables_before = project.tables.size();
+    const std::uint32_t created_id = entry.load_sample(project);
+    const auto select_table_by_id = [&](std::uint32_t tid) {
+        for (std::size_t i = 0; i < project.tables.size(); ++i) {
+            if (project.tables[i].id == tid) {
+                table_index = static_cast<int>(i);
+                return true;
+            }
+        }
+        return false;
+    };
+    row = col = 0;
+    Pane target_pane = Data;
+    std::uint32_t target_record = 0;
+    if (entry.category == TutorialCategory::analysis || entry.category == TutorialCategory::curve_fit) {
+        if (const auto* a = project.find_analysis(created_id)) {
+            select_table_by_id(a->table);
+            target_record = created_id;
+            target_pane = test_now ? Results : Data;
+        }
+    } else if (entry.category == TutorialCategory::plot) {
+        if (const auto* g = project.find_graph(created_id)) {
+            select_table_by_id(g->table);
+            target_record = created_id;
+            target_pane = test_now ? Graphs : Data;
+        }
+    } else if (entry.category == TutorialCategory::layout) {
+        if (project.tables.size() > tables_before) table_index = static_cast<int>(tables_before);
+        target_record = created_id;
+        target_pane = test_now ? Layouts : Data;
+    } else {
+        select_table_by_id(created_id);
+        target_pane = Data;
+    }
+    switch_pane(target_pane, target_record);
+    refresh_table_list();
+    refresh();
+    if (pane == Data && table()) {
+        start_row_highlight(0, std::min<std::size_t>(table()->rows.size(), 50));
+    }
+    set_status(L"Guia carregado · " + entry.title);
+}
+
+bool App::apply_pending_tutorial(bool test_now) {
+    if (!pending_tutorial) return false;
+    const auto* entry = pending_tutorial;
+    pending_tutorial = nullptr;
+    load_tutorial_entry(*entry, test_now);
+    return true;
+}
+
+void App::open_tutorials() {
+    const auto chosen = open_tutorial_browser(hwnd, font, bold);
+    if (!chosen) return;
+    load_tutorial_entry(*chosen->first, chosen->second);
+}
+
+void App::configure_presets() {
+    const auto ui_list = all_ui_presets();
+    const auto graph_list = all_graph_presets();
+    const auto table_list_presets = all_table_presets();
+    std::vector<std::wstring> ui_labels, graph_labels, table_labels;
+    for (auto u : ui_list) ui_labels.push_back(ui_preset_label(u));
+    for (auto g : graph_list) graph_labels.push_back(graph_preset_label(g));
+    for (auto t : table_list_presets) table_labels.push_back(table_preset_label(t));
+    const std::vector<std::wstring> anim_opts{L"Ativadas (≤ 250 ms)", L"Desativadas"};
+    const auto values = form(hwnd, font, L"Personalizar predefinições",
+        {{L"Interface (UI)", ui_preset_label(presets.ui), ui_labels},
+         {L"Gráfico padrão", graph_preset_label(presets.default_graph), graph_labels},
+         {L"Estilo da tabela", table_preset_label(presets.table), table_labels},
+         {L"Animações rápidas", anim_opts[presets.animations_enabled ? 0 : 1], anim_opts}},
+        std::nullopt, bold);
+    if (!values) return;
+    presets.ui = ui_list.at(index_of(ui_labels, values->at(0)));
+    presets.default_graph = graph_list.at(index_of(graph_labels, values->at(1)));
+    presets.table = table_list_presets.at(index_of(table_labels, values->at(2)));
+    presets.animations_enabled = (values->at(3) == anim_opts[0]);
+    if (!presets.animations_enabled) animations.finish_all();
+    save_presets(presets);
+    apply_ui_preset();
+    refresh();
+    set_status(L"Predefinições aplicadas e salvas · " + ui_preset_label(presets.ui));
+}
+
+void App::generate_clean_outliers_table() {
+    const auto* t = table();
+    if (!t) return;
+    const Analysis* target = nullptr;
+    if (pane == Results && record_id) {
+        const auto* a = project.find_analysis(record_id);
+        if (a && a->table == t->id && a->method == static_cast<unsigned>(Method::identify_outliers)) target = a;
+    }
+    if (!target) {
+        for (const auto& a : project.analyses) {
+            if (a.table == t->id && a.method == static_cast<unsigned>(Method::identify_outliers)) {
+                target = &a;
+                break;
+            }
+        }
+    }
+    if (!target) throw std::runtime_error("Execute uma análise de Identificação de outliers nesta tabela primeiro.");
+    Table cleaned = create_cleaned_table_without_outliers(*t, *target);
+    checkpoint(false);
+    cleaned.id = project.id();
+    project.tables.push_back(std::move(cleaned));
+    table_index = static_cast<int>(project.tables.size() - 1);
+    row = col = 0;
+    switch_pane(Data, 0);
+    refresh_table_list();
+    refresh();
+    if (table()) start_row_highlight(0, std::min<std::size_t>(table()->rows.size(), 50));
+    set_status(L"Tabela limpa gerada · outliers marcados como excluídos.");
+}
+
+void App::utility_transpose() {
+    const auto* t = table();
+    if (!t) return;
+    pending_tutorial = nullptr;
+    const auto values = form(hwnd, font, L"Transpor tabela",
+        {{L"Nome da nova tabela", t->name + L" · transposta"}},
+        std::nullopt, bold,
+        [](const std::vector<HWND>&) { return std::pair{TutorialCategory::utility, static_cast<std::uint32_t>(UtilityId::transpose)}; },
+        &pending_tutorial);
+    if (!values) { apply_pending_tutorial(true); return; }
+    auto created = transpose_table(*t, values->at(0));
+    checkpoint(false);
+    created.id = project.id();
+    project.tables.push_back(std::move(created));
+    table_index = static_cast<int>(project.tables.size() - 1);
+    row = col = 0;
+    switch_pane(Data, 0);
+    refresh_table_list();
+    refresh();
+    if (table()) start_row_highlight(0, std::min<std::size_t>(table()->rows.size(), 50));
+    set_status(L"Tabela transposta criada.");
+}
+
+void App::utility_sort() {
+    auto* t = table();
+    if (!t || t->columns.empty()) return;
+    require_editable_table();
+    pending_tutorial = nullptr;
+    std::vector<std::wstring> col_names;
+    for (std::size_t i = 0; i < t->columns.size(); ++i) {
+        col_names.push_back(std::to_wstring(i + 1) + L". " + t->columns[i].name);
+    }
+    const std::size_t initial_col = std::min(col, t->columns.size() - 1);
+    const std::vector<std::wstring> directions{L"Crescente", L"Decrescente"};
+    const auto values = form(hwnd, font, L"Ordenar linhas",
+        {{L"Coluna-chave", col_names[initial_col], col_names}, {L"Ordem", directions[0], directions}},
+        std::nullopt, bold,
+        [](const std::vector<HWND>&) { return std::pair{TutorialCategory::utility, static_cast<std::uint32_t>(UtilityId::sort_rows)}; },
+        &pending_tutorial);
+    if (!values) { apply_pending_tutorial(true); return; }
+    const auto sort_col = index_of(col_names, values->at(0));
+    const bool ascending = (values->at(1) == directions[0]);
+    checkpoint(true);
+    sort_table_rows(*t, sort_col, ascending);
+    switch_pane(Data, 0);
+    refresh();
+    start_row_highlight(0, std::min<std::size_t>(t->rows.size(), 50));
+    set_status(L"Linhas ordenadas por " + t->columns[sort_col].name + L".");
+}
+
+void App::utility_reverse() {
+    auto* t = table();
+    if (!t) return;
+    require_editable_table();
+    checkpoint(true);
+    reverse_table_rows(*t);
+    switch_pane(Data, 0);
+    refresh();
+    start_row_highlight(0, std::min<std::size_t>(t->rows.size(), 50));
+    set_status(L"Ordem das linhas invertida.");
+}
+
+void App::utility_prune() {
+    const auto* t = table();
+    if (!t) return;
+    pending_tutorial = nullptr;
+    const std::vector<std::wstring> modes{L"Manter 1 a cada k linhas", L"Média por blocos de k linhas"};
+    const auto values = form(hwnd, font, L"Podar / reduzir linhas",
+        {{L"Nome da nova tabela", t->name + L" · reduzida"},
+         {L"Passo (k ≥ 2)", L"2"},
+         {L"Método", modes[0], modes}},
+        std::nullopt, bold,
+        [](const std::vector<HWND>&) { return std::pair{TutorialCategory::utility, static_cast<std::uint32_t>(UtilityId::prune_rows)}; },
+        &pending_tutorial);
+    if (!values) { apply_pending_tutorial(true); return; }
+    const auto step = number(values->at(1));
+    if (!step || *step < 2. || *step > 2'000'000. || std::trunc(*step) != *step) {
+        throw std::runtime_error("Informe um passo inteiro maior ou igual a 2.");
+    }
+    auto created = prune_table_rows(*t, static_cast<std::size_t>(*step), values->at(2) == modes[1], values->at(0));
+    checkpoint(false);
+    created.id = project.id();
+    project.tables.push_back(std::move(created));
+    table_index = static_cast<int>(project.tables.size() - 1);
+    row = col = 0;
+    switch_pane(Data, 0);
+    refresh_table_list();
+    refresh();
+    if (table()) start_row_highlight(0, std::min<std::size_t>(table()->rows.size(), 50));
+    set_status(L"Tabela reduzida criada.");
+}
+
+void App::utility_remove_baseline() {
+    const auto* t = table();
+    if (!t || t->columns.empty()) return;
+    pending_tutorial = nullptr;
+    std::vector<std::wstring> col_names;
+    for (std::size_t i = 0; i < t->columns.size(); ++i) {
+        col_names.push_back(std::to_wstring(i + 1) + L". " + t->columns[i].name);
+    }
+    const std::vector<std::wstring> modes{
+        L"Subtrair (Y − base)", L"Dividir (Y / base)", L"Diferença percentual (100·(Y − base)/base)"};
+    const auto values = form(hwnd, font, L"Remover linha de base",
+        {{L"Nome da nova tabela", t->name + L" · sem linha de base"},
+         {L"Coluna de referência", col_names[0], col_names},
+         {L"Operação", modes[0], modes}},
+        std::nullopt, bold,
+        [](const std::vector<HWND>&) { return std::pair{TutorialCategory::utility, static_cast<std::uint32_t>(UtilityId::remove_baseline)}; },
+        &pending_tutorial);
+    if (!values) { apply_pending_tutorial(true); return; }
+    const auto base_col = index_of(col_names, values->at(1));
+    const int mode = static_cast<int>(index_of(modes, values->at(2)));
+    auto created = remove_baseline_table(*t, base_col, mode, values->at(0));
+    checkpoint(false);
+    created.id = project.id();
+    project.tables.push_back(std::move(created));
+    table_index = static_cast<int>(project.tables.size() - 1);
+    row = col = 0;
+    switch_pane(Data, 0);
+    refresh_table_list();
+    refresh();
+    if (table()) start_row_highlight(0, std::min<std::size_t>(table()->rows.size(), 50));
+    set_status(L"Tabela sem linha de base criada.");
+}
+
+void App::utility_create_series() {
+    pending_tutorial = nullptr;
+    const std::vector<std::wstring> scales{L"Linear", L"Logarítmica (base 10)"};
+    const auto values = form(hwnd, font, L"Criar série X",
+        {{L"Nome da tabela", L"Série X · " + std::to_wstring(project.tables.size() + 1)},
+         {L"Início", L"0"},
+         {L"Fim", L"100"},
+         {L"Quantidade de pontos", L"11"},
+         {L"Espaçamento", scales[0], scales}},
+        std::nullopt, bold,
+        [](const std::vector<HWND>&) { return std::pair{TutorialCategory::utility, static_cast<std::uint32_t>(UtilityId::create_series)}; },
+        &pending_tutorial);
+    if (!values) { apply_pending_tutorial(true); return; }
+    const auto start_val = number(values->at(1));
+    const auto end_val = number(values->at(2));
+    const auto count_val = number(values->at(3));
+    if (!start_val || !end_val || !count_val || *count_val < 2. || *count_val > 2'000'000. || std::trunc(*count_val) != *count_val) {
+        throw std::runtime_error("Informe limites finitos e uma quantidade inteira de pontos (2 a 2.000.000).");
+    }
+    auto created = create_series_table(values->at(0), *start_val, *end_val,
+                                       static_cast<std::size_t>(*count_val), values->at(4) == scales[1]);
+    checkpoint(false);
+    created.id = project.id();
+    project.tables.push_back(std::move(created));
+    table_index = static_cast<int>(project.tables.size() - 1);
+    row = col = 0;
+    switch_pane(Data, 0);
+    refresh_table_list();
+    refresh();
+    if (table()) start_row_highlight(0, std::min<std::size_t>(table()->rows.size(), 50));
+    set_status(L"Série X criada.");
 }
 
 void App::configure_table(bool editing) {
     if (editing && !table()) return;
+    pending_tutorial = nullptr;
     if (editing) {
         const auto values = form(hwnd, font, L"Propriedades da tabela",
             {{L"Nome", table()->name}, {L"Notas", table()->notes}});
@@ -1265,8 +2239,9 @@ void App::configure_table(bool editing) {
         table()->name = values->at(0);
         table()->notes = values->at(1);
     } else {
-        const auto picked = choose_new_table(hwnd, font, bold, L"Tabela " + std::to_wstring(project.tables.size() + 1));
-        if (!picked) return;
+        const auto picked = choose_new_table(hwnd, font, bold, L"Tabela " + std::to_wstring(project.tables.size() + 1),
+                                             &pending_tutorial);
+        if (!picked) { apply_pending_tutorial(true); return; }
         if (picked->first.empty()) throw std::runtime_error("Informe um nome de tabela.");
         checkpoint(false);
         auto created = new_table(picked->first, picked->second);
@@ -1274,7 +2249,7 @@ void App::configure_table(bool editing) {
         project.tables.push_back(std::move(created));
         table_index = static_cast<int>(project.tables.size() - 1);
         row = col = 0;
-        pane = Data;
+        switch_pane(Data, 0);
     }
     refresh_table_list();
     refresh();
@@ -1294,7 +2269,7 @@ void App::configure_column(bool editing) {
     checkpoint(true);
     if (editing) t->columns[col] = std::move(value);
     else { t->add_column(std::move(value)); col = t->columns.size() - 1; }
-    pane = Data;
+    switch_pane(Data, 0);
     refresh();
 }
 
@@ -1306,23 +2281,36 @@ void App::configure_transform(bool editing) {
         configure_simulation(true);
         return;
     }
+    pending_tutorial = nullptr;
     const auto* source = editing ? project.find_table(current->transform->source) : current;
     if (!source) throw std::runtime_error("A tabela de origem não está disponível.");
     auto specification = editing ? *current->transform : TableTransform{source->id};
+    std::vector<TransformOperation> op_values;
     std::vector<std::wstring> operations;
-    for (unsigned i = 0; i <= static_cast<unsigned>(TransformOperation::z_score); ++i) {
-        operations.push_back(transform_label(static_cast<TransformOperation>(i)));
+    for (unsigned i = 0; i <= static_cast<unsigned>(TransformOperation::cumulative_sum); ++i) {
+        const auto op = static_cast<TransformOperation>(i);
+        if (op == TransformOperation::gaussian_noise) continue;
+        op_values.push_back(op);
+        operations.push_back(transform_label(op));
     }
     std::vector<std::wstring> targets{L"Valores (Y)", L"Coluna X", L"X e valores (Y)"};
     if (!source->role_column(Role::x) && !editing) targets.resize(1);
     const auto proposal = editing ? current->name : source->name + L" · transformação";
     const auto options = form(hwnd, font, editing ? L"Editar transformação" : L"Transformar dados",
         {{L"Nome do resultado", proposal}, {L"Operação", transform_label(specification.operation), operations},
-         {L"Aplicar a", targets.at(static_cast<unsigned>(specification.target)), targets}});
-    if (!options) return;
+         {L"Aplicar a", targets.at(static_cast<unsigned>(specification.target)), targets}},
+        std::nullopt, bold,
+        [&](const std::vector<HWND>& inputs) -> std::optional<std::pair<TutorialCategory, std::uint32_t>> {
+            if (inputs.size() < 2) return std::nullopt;
+            const auto sel = SendMessageW(inputs[1], CB_GETCURSEL, 0, 0);
+            if (sel < 0 || static_cast<std::size_t>(sel) >= op_values.size()) return std::nullopt;
+            return std::pair{TutorialCategory::transform, static_cast<std::uint32_t>(op_values[sel])};
+        },
+        &pending_tutorial);
+    if (!options) { apply_pending_tutorial(true); return; }
     if (options->front().empty()) throw std::runtime_error("Informe um nome para o resultado.");
     const auto prior_operation = specification.operation;
-    specification.operation = static_cast<TransformOperation>(index_of(operations, options->at(1)));
+    specification.operation = op_values.at(index_of(operations, options->at(1)));
     specification.target = static_cast<TransformTarget>(index_of(targets, options->at(2)));
     if (specification.operation != prior_operation) specification.parameter = 1;
     const auto parameter = transform_parameter_label(specification.operation);
@@ -1331,8 +2319,12 @@ void App::configure_transform(bool editing) {
         std::vector<Field> settings;
         if (!parameter.empty()) settings.push_back({parameter, number_text(specification.parameter, 17)});
         if (!editing) settings.push_back({L"Criar gráfico", L"Não", {L"Não", L"Sim"}});
-        const auto details = form(hwnd, font, L"Opções da transformação", settings);
-        if (!details) return;
+        const auto details = form(hwnd, font, L"Opções da transformação", settings, std::nullopt, bold,
+            [&](const std::vector<HWND>&) {
+                return std::pair{TutorialCategory::transform, static_cast<std::uint32_t>(specification.operation)};
+            },
+            &pending_tutorial);
+        if (!details) { apply_pending_tutorial(true); return; }
         if (!parameter.empty()) {
             const auto input = number(details->front());
             if (!input) throw std::runtime_error("Informe um parâmetro numérico.");
@@ -1350,15 +2342,19 @@ void App::configure_transform(bool editing) {
         *current = std::move(destination);
     } else {
         destination.id = project.id();
-        if (chart) project.graphs.push_back({project.id(), destination.id, destination.name,
-                                             compatible_plots(destination.kind).front()});
+        if (chart) {
+            Graph g{project.id(), destination.id, destination.name, compatible_plots(destination.kind).front()};
+            apply_graph_preset(g, presets.default_graph);
+            project.graphs.push_back(std::move(g));
+        }
         project.tables.push_back(std::move(destination));
         table_index = static_cast<int>(project.tables.size() - 1);
         row = col = 0;
     }
-    pane = Data;
+    switch_pane(Data, 0);
     refresh_table_list();
     refresh();
+    if (table()) start_row_highlight(0, std::min<std::size_t>(table()->rows.size(), 50));
 }
 
 void App::configure_simulation(bool editing) {
@@ -1367,12 +2363,18 @@ void App::configure_simulation(bool editing) {
     if (editing && (!current->transform || current->transform->operation != TransformOperation::gaussian_noise)) {
         throw std::runtime_error("Selecione os dados de uma simulação existente.");
     }
+    pending_tutorial = nullptr;
     const auto title = editing ? current->name : current->name + L" · simulação";
     const auto sd = editing ? current->transform->parameter : 1.;
     const auto seed = editing ? current->transform->seed : 1u;
     const auto options = form(hwnd, font, L"Simulação de valores de Y",
-        {{L"Nome", title}, {L"Desvio padrão", number_text(sd, 17)}, {L"Semente", std::to_wstring(seed)}});
-    if (!options) return;
+        {{L"Nome", title}, {L"Desvio padrão", number_text(sd, 17)}, {L"Semente", std::to_wstring(seed)}},
+        std::nullopt, bold,
+        [](const std::vector<HWND>&) {
+            return std::pair{TutorialCategory::analysis, static_cast<std::uint32_t>(Method::simulation)};
+        },
+        &pending_tutorial);
+    if (!options) { apply_pending_tutorial(true); return; }
     const auto deviation = number(options->at(1)), random_seed = number(options->at(2));
     if (options->front().empty() || !deviation || *deviation < 0 || !random_seed || *random_seed < 0 ||
         *random_seed > std::numeric_limits<std::uint32_t>::max() || std::floor(*random_seed) != *random_seed) {
@@ -1394,7 +2396,7 @@ void App::configure_simulation(bool editing) {
         record_id = add_simulation(project, current->id, options->front(), *deviation, selected_seed);
         table_index = static_cast<int>(project.tables.size() - 1);
         row = col = 0;
-        pane = Results;
+        switch_pane(Results, record_id);
     }
     refresh_table_list();
     refresh();
@@ -1418,7 +2420,7 @@ std::optional<ComparisonOptions> configure_comparisons(HWND hwnd, HFONT font, Me
     using P = ComparisonPairs;
     using T = ComparisonTest;
     const bool factorial = method == Method::two_way || method == Method::three_way;
-    const bool unequal = method == Method::welch_anova;
+    const bool unequal = method == Method::welch_anova || method == Method::brown_forsythe_anova;
     const bool ranks = method == Method::kruskal_wallis || method == Method::friedman;
     const std::vector<std::wstring> scope_labels{L"Médias dos grupos", L"Médias das linhas",
         L"Grupos dentro de cada linha", L"Linhas dentro de cada grupo", L"Médias das células"};
@@ -1452,7 +2454,14 @@ std::optional<ComparisonOptions> configure_comparisons(HWND hwnd, HFONT font, Me
         tests = {T::dunn, T::dunn_unadjusted};
     } else {
         if (options.separate) {
-            if (options.pairs == P::all) tests.push_back(unequal ? T::games_howell : T::tukey);
+            if (options.pairs == P::all) {
+                if (unequal) {
+                    tests.push_back(T::games_howell);
+                } else {
+                    tests.push_back(T::tukey);
+                    tests.push_back(T::newman_keuls);
+                }
+            }
             if (!unequal && options.pairs == P::control) tests.push_back(T::dunnett);
         }
         if (unequal && options.pairs == P::all) {
@@ -1565,11 +2574,12 @@ void App::configure_analysis(const Analysis* editing) {
         configure_simulation(true);
         return;
     }
+    pending_tutorial = nullptr;
     const auto methods = compatible_methods(t->kind);
     auto selected = editing ? static_cast<Method>(editing->method) : methods.front();
     if (!editing) {
-        const auto choose = choose_method(hwnd, font, methods);
-        if (!choose) return;
+        const auto choose = choose_method(hwnd, font, bold, methods, &pending_tutorial);
+        if (!choose) { apply_pending_tutorial(true); return; }
         selected = *choose;
     }
     auto columns = t->value_columns();
@@ -1577,17 +2587,29 @@ void App::configure_analysis(const Analysis* editing) {
     else columns.resize(default_column_count(selected, columns.size()));
     const auto column_label = selected == Method::p_values ? L"Coluna de p" :
                               selected == Method::multiple_linear ? L"Resposta, preditores" :
-                              selected == Method::roc ? L"Negativa, positiva" : L"Colunas (posições)";
+                              selected == Method::roc ? L"Negativa, positiva" :
+                              (selected == Method::binomial_test || selected == Method::parts_goodness_of_fit) ? L"Coluna(s) (posições)" :
+                              L"Colunas (posições)";
     std::vector<Field> fields{{L"Título", editing ? editing->title : method_label(selected)},
                               {column_label, indices_text(columns)}};
-    const bool reference = selected == Method::one_sample || selected == Method::wilcoxon_one_sample;
+
+    std::optional<std::size_t> poly_idx, ref_idx, rep_idx, norm_idx, outlier_idx, binom_idx, corr_idx,
+                               deming_idx, spline_idx, sdi_idx, cmp_idx, p_idx;
+
     const bool polynomial = is_polynomial_fit(selected);
     const std::vector<std::wstring> centering{L"X original", L"X centrado na média"};
-    if (polynomial) fields.push_back({L"Base dos coeficientes", centering[editing && editing->parameter == 1.], centering});
+    if (polynomial) {
+        poly_idx = fields.size();
+        fields.push_back({L"Base dos coeficientes", centering[editing && editing->parameter == 1.], centering});
+    }
+
+    const bool reference = selected == Method::one_sample || selected == Method::wilcoxon_one_sample;
     if (reference) {
+        ref_idx = fields.size();
         fields.push_back({selected == Method::one_sample ? L"Média de referência" : L"Mediana de referência",
                           editing ? number_text(editing->parameter) : L"0"});
     }
+
     const bool factorial_anova = selected == Method::repeated_three_way;
     const bool factorial_repeats = factorial_anova || selected == Method::mixed_three_way;
     const std::vector<std::wstring> repeated_factors{L"A · linhas", L"B · primeiro fator dos grupos", L"A e B",
@@ -1595,6 +2617,7 @@ void App::configure_analysis(const Analysis* editing) {
     const std::vector<std::wstring> sphericity{L"Assumir esfericidade", L"Geisser–Greenhouse"};
     const std::vector<std::wstring> incomplete_data{L"Usar apenas sujeitos completos", L"Ajustar modelo misto"};
     if (factorial_repeats) {
+        rep_idx = fields.size();
         const auto saved = editing ? static_cast<unsigned>(editing->parameter) : 25u;
         const auto mask = saved & 7u;
         fields.push_back({L"Fatores repetidos", repeated_factors.at(mask ? mask - 1 : 0), repeated_factors});
@@ -1603,10 +2626,69 @@ void App::configure_analysis(const Analysis* editing) {
             fields.push_back({L"Dados incompletos", incomplete_data[(saved & 16u) != 0], incomplete_data});
         }
     }
+
+    const std::vector<std::wstring> normality_modes{L"Normalidade (escala original)", L"Lognormalidade (ln Y)"};
+    if (selected == Method::normality_tests) {
+        norm_idx = fields.size();
+        fields.push_back({L"Escala da análise", normality_modes[editing && editing->parameter == 1.0 ? 1 : 0], normality_modes});
+    }
+
+    const std::vector<std::wstring> outlier_modes{
+        L"ROUT (Q = 1%)", L"ROUT (Q = 0,1%)", L"ROUT (Q = 5%)", L"Grubbs (α = 0,05)", L"Grubbs iterativo (α = 0,05)"};
+    const std::array<double, 5> outlier_params{1.0, 0.1, 5.0, -1.0, -2.0};
+    if (selected == Method::identify_outliers) {
+        outlier_idx = fields.size();
+        std::size_t mode_i = 0;
+        if (editing) {
+            const double p = editing->parameter;
+            if (p <= -1.5) mode_i = 4;
+            else if (p < 0.) mode_i = 3;
+            else if (std::abs(p - 0.1) < 1e-6) mode_i = 1;
+            else if (std::abs(p - 5.0) < 1e-6) mode_i = 2;
+        }
+        fields.push_back({L"Método de detecção", outlier_modes[mode_i], outlier_modes});
+    }
+
+    if (selected == Method::binomial_test) {
+        binom_idx = fields.size();
+        const double p0 = (editing && editing->parameter > 0. && editing->parameter < 1.) ? editing->parameter : 0.5;
+        fields.push_back({L"Proporção esperada (p0)", number_text(p0, 17)});
+    }
+
+    const std::vector<std::wstring> corr_modes{L"Pearson (r)", L"Spearman (ρ)"};
+    if (selected == Method::correlation_matrix) {
+        corr_idx = fields.size();
+        fields.push_back({L"Correlação", corr_modes[editing && editing->parameter == 1.0 ? 1 : 0], corr_modes});
+    }
+
+    if (selected == Method::deming_regression) {
+        deming_idx = fields.size();
+        const double lam = (editing && editing->parameter > 0.) ? editing->parameter : 1.0;
+        fields.push_back({L"Razão de variâncias λ (σx²/σy²)", number_text(lam, 17)});
+    }
+
+    const std::vector<std::wstring> spline_modes{
+        L"Spline cúbica natural", L"Spline de Akima", L"LOWESS (suavização local)"};
+    if (selected == Method::fit_spline_lowess) {
+        spline_idx = fields.size();
+        const int idx = editing ? std::clamp(static_cast<int>(std::llround(editing->parameter)), 0, 2) : 0;
+        fields.push_back({L"Modelo de curva", spline_modes[idx], spline_modes});
+    }
+
+    const std::vector<std::wstring> sdi_modes{
+        L"Suavização Savitzky–Golay", L"Primeira derivada (dY/dX)",
+        L"Segunda derivada (d²Y/dX²)", L"Integral acumulada (∫Y dX)"};
+    if (selected == Method::smooth_differentiate_integrate) {
+        sdi_idx = fields.size();
+        const int idx = editing ? std::clamp(static_cast<int>(std::llround(editing->parameter)), 0, 3) : 0;
+        fields.push_back({L"Operação", sdi_modes[idx], sdi_modes});
+    }
+
     const bool p_values = selected == Method::p_values;
     const bool supports_comparisons = !p_values && supports_multiple_comparisons(selected);
     const std::vector<std::wstring> comparison_choices{L"Sem comparações", L"Configurar comparações"};
     if (supports_comparisons) {
+        cmp_idx = fields.size();
         fields.push_back({L"Comparações", comparison_choices[editing && editing->comparisons.has_value()], comparison_choices});
     }
     using T = ComparisonTest;
@@ -1614,6 +2696,7 @@ void App::configure_analysis(const Analysis* editing) {
                              T::holm_sidak, T::bonferroni, T::sidak};
     std::vector<std::wstring> p_options;
     if (p_values) {
+        p_idx = fields.size();
         for (auto test : p_tests) p_options.push_back(comparison_test_label(test));
         const auto previous = editing && editing->comparisons ? *editing->comparisons : ComparisonOptions{p_tests.front()};
         fields.push_back({L"Método de ajuste", comparison_test_label(previous.test), p_options});
@@ -1625,8 +2708,10 @@ void App::configure_analysis(const Analysis* editing) {
     const std::wstring separate = L"Por série", together = L"Compartilhado entre séries", fixed = L"Fixo";
     for (std::size_t i = 0; i < shareable.size(); ++i) {
         const bool shared = editing && (editing->shared_parameters & (1u << i));
-        const bool constrained = editing && editing->fixed_parameters[i];
-        fields.push_back({shareable[i], constrained ? fixed : shared ? together : separate, {separate, together, fixed}});
+        const bool force_comp_i = (selected == Method::competitive_inhibition && i == 3);
+        const bool constrained = force_comp_i || (editing && editing->fixed_parameters[i]);
+        fields.push_back({shareable[i], constrained ? fixed : shared ? together : separate,
+                          force_comp_i ? std::vector<std::wstring>{fixed} : std::vector<std::wstring>{separate, together, fixed}});
     }
     std::vector<std::wstring> weights;
     const std::vector<std::wstring> equation_types{L"Explícita (Y = f(X))", L"Implícita (Y = f(X, Y))",
@@ -1643,15 +2728,38 @@ void App::configure_analysis(const Analysis* editing) {
         }
         fields.push_back({L"Ponderação", weights.at(editing ? static_cast<unsigned>(editing->weighting) : 0), weights});
     }
-    const auto values = form(hwnd, font, L"Configurar análise", fields);
-    if (!values) return;
-    auto parameter = reference ? number(values->at(2)) : std::optional(0.);
-    if (polynomial) parameter = static_cast<double>(index_of(centering, values->at(2)));
-    if (factorial_repeats) {
-        parameter = static_cast<double>((index_of(repeated_factors, values->at(2)) + 1) |
-                                       (values->at(3) == sphericity[1] ? 8u : 0u) |
-                                       (factorial_anova && values->at(4) == incomplete_data[1] ? 16u : 0u));
+    const auto values = form(hwnd, font, L"Configurar análise", fields, std::nullopt, bold,
+        [selected](const std::vector<HWND>&) {
+            return std::pair{is_fit(selected) ? TutorialCategory::curve_fit : TutorialCategory::analysis,
+                             static_cast<std::uint32_t>(selected)};
+        },
+        &pending_tutorial);
+    if (!values) { apply_pending_tutorial(true); return; }
+
+    std::optional<double> parameter = 0.;
+    if (ref_idx) parameter = number(values->at(*ref_idx));
+    if (poly_idx) parameter = static_cast<double>(index_of(centering, values->at(*poly_idx)));
+    if (rep_idx) {
+        parameter = static_cast<double>((index_of(repeated_factors, values->at(*rep_idx)) + 1) |
+                                        (values->at(*rep_idx + 1) == sphericity[1] ? 8u : 0u) |
+                                        (factorial_anova && values->at(*rep_idx + 2) == incomplete_data[1] ? 16u : 0u));
     }
+    if (norm_idx) parameter = static_cast<double>(index_of(normality_modes, values->at(*norm_idx)));
+    if (outlier_idx) parameter = outlier_params.at(index_of(outlier_modes, values->at(*outlier_idx)));
+    if (binom_idx) {
+        const auto p0 = number(values->at(*binom_idx));
+        if (!p0 || !(*p0 > 0. && *p0 < 1.)) throw std::runtime_error("Informe uma proporção esperada p0 estritamente entre 0 e 1.");
+        parameter = *p0;
+    }
+    if (corr_idx) parameter = static_cast<double>(index_of(corr_modes, values->at(*corr_idx)));
+    if (deming_idx) {
+        const auto lam = number(values->at(*deming_idx));
+        if (!lam || !std::isfinite(*lam) || *lam <= 0.) throw std::runtime_error("Informe uma razão de variâncias λ positiva.");
+        parameter = *lam;
+    }
+    if (spline_idx) parameter = static_cast<double>(index_of(spline_modes, values->at(*spline_idx)));
+    if (sdi_idx) parameter = static_cast<double>(index_of(sdi_modes, values->at(*sdi_idx)));
+
     if (!parameter || values->front().empty()) throw std::runtime_error("Informe um título e, quando exibida, uma referência numérica.");
     Analysis item{editing ? editing->id : 0, t->id, values->front(), static_cast<unsigned>(selected),
                   indexed(values->at(1), t->columns.size()), *parameter};
@@ -1662,16 +2770,18 @@ void App::configure_analysis(const Analysis* editing) {
         item.frequency = distribution->options;
         create_histogram = distribution->create_graph;
     }
-    if (p_values) {
+    if (p_idx) {
         auto& options = item.comparisons.emplace();
-        options.test = p_tests[index_of(p_options, values->at(2))];
-        const auto alpha = number(values->at(3));
+        options.test = p_tests[index_of(p_options, values->at(*p_idx))];
+        const auto alpha = number(values->at(*p_idx + 1));
         if (!alpha || !(*alpha > 0. && *alpha < 1.)) throw std::runtime_error("Informe uma fração maior que zero e menor que um.");
         options.alpha = *alpha;
     }
-    if (supports_comparisons && values->at(2) == comparison_choices[1]) {
+    if (cmp_idx && values->at(*cmp_idx) == comparison_choices[1]) {
         ComparisonOptions options;
-        if (selected == Method::welch_anova) options.test = ComparisonTest::games_howell;
+        if (selected == Method::welch_anova || selected == Method::brown_forsythe_anova) {
+            options.test = ComparisonTest::games_howell;
+        }
         if (editing && editing->comparisons) options = *editing->comparisons;
         item.comparisons = configure_comparisons(hwnd, font, selected, std::move(options));
         if (!item.comparisons) return;
@@ -1683,8 +2793,10 @@ void App::configure_analysis(const Analysis* editing) {
         if (values->at(share_start + i) == together) item.shared_parameters |= 1u << i;
         if (values->at(share_start + i) == fixed) {
             fixed_indices.push_back(i);
-            constants.push_back({shareable[i], editing && editing->fixed_parameters[i] ?
-                number_text(*editing->fixed_parameters[i], 17) : L""});
+            std::wstring initial_const;
+            if (editing && editing->fixed_parameters[i]) initial_const = number_text(*editing->fixed_parameters[i], 17);
+            else if (selected == Method::competitive_inhibition && i == 3) initial_const = L"1";
+            constants.push_back({shareable[i], std::move(initial_const)});
         }
     }
     if (custom) {
@@ -1740,6 +2852,9 @@ void App::configure_analysis(const Analysis* editing) {
             item.fixed_parameters[fixed_indices[j]] = *value;
         }
     }
+    if (selected == Method::competitive_inhibition && !item.fixed_parameters[3]) {
+        item.fixed_parameters[3] = 1.0;
+    }
     analyze(*t, item);
     checkpoint();
     if (!editing) {
@@ -1747,23 +2862,25 @@ void App::configure_analysis(const Analysis* editing) {
         project.analyses.push_back(item);
         if (create_histogram) {
             Graph histogram{project.id(), item.table, item.title, PlotKind::histogram};
+            apply_graph_preset(histogram, presets.default_graph);
             histogram.fit = item.id;
             histogram.error = ErrorBars::none;
             project.graphs.push_back(std::move(histogram));
         }
     } else for (auto& a : project.analyses) if (a.id == item.id) a = item;
-    pane = Results;
-    record_id = item.id;
+    switch_pane(Results, item.id);
     refresh();
 }
 
 void App::configure_graph(const Graph* editing) {
     const auto* t = table();
     if (!t) return;
+    pending_tutorial = nullptr;
     const auto kinds = compatible_plots(t->kind);
     std::vector<std::wstring> labels;
     for (auto kind : kinds) labels.push_back(plot_kind_label(kind));
     Graph g = editing ? *editing : Graph{0, t->id, t->name, kinds.front()};
+    if (!editing) apply_graph_preset(g, presets.default_graph);
     if (!editing && pane == Results) {
         const auto* analysis = project.find_analysis(record_id);
         if (analysis && analysis->table == t->id) {
@@ -1796,6 +2913,13 @@ void App::configure_graph(const Graph* editing) {
     const auto fit = std::find(ids.begin(), ids.end(), g.fit);
     const std::vector<std::wstring> bands{L"Oculta", L"Confiança da média (95%)", L"Predição de observação (95%)"};
     const std::vector<std::wstring> palettes{L"Clássica", L"Okabe–Ito (daltônicos)", L"Monocromática", L"Pastel"};
+    const auto preset_values = all_graph_presets();
+    std::vector<std::wstring> preset_labels;
+    for (auto p : preset_values) preset_labels.push_back(graph_preset_label(p));
+    const auto initial_preset = g.preset;
+    const auto initial_palette = g.palette;
+    const auto initial_grid = g.grid;
+    const auto initial_legend = g.legend;
     const auto bound_text = [](const std::optional<AxisRange>& range, std::optional<double> AxisRange::* field) {
         return range && (*range).*field ? number_text(*((*range).*field), 17) : std::wstring();
     };
@@ -1811,8 +2935,17 @@ void App::configure_graph(const Graph* editing) {
          {L"Intervalo em Y", bound_text(g.y_range, &AxisRange::interval)},
          {L"Faixa da regressão", bands.at(static_cast<unsigned>(g.band)), bands},
          {L"Paleta de cores", palettes.at(static_cast<unsigned>(g.palette)), palettes},
-         {L"Linhas de grade", g.grid ? L"Sim" : L"Não", yes_no}});
-    if (!data) return;
+         {L"Linhas de grade", g.grid ? L"Sim" : L"Não", yes_no},
+         {L"Predefinição visual", graph_preset_label(g.preset), preset_labels}},
+        std::nullopt, bold,
+        [&](const std::vector<HWND>& inputs) -> std::optional<std::pair<TutorialCategory, std::uint32_t>> {
+            if (inputs.size() < 2) return std::nullopt;
+            const auto sel = SendMessageW(inputs[1], CB_GETCURSEL, 0, 0);
+            if (sel < 0 || static_cast<std::size_t>(sel) >= kinds.size()) return std::nullopt;
+            return std::pair{TutorialCategory::plot, static_cast<std::uint32_t>(kinds[sel])};
+        },
+        &pending_tutorial);
+    if (!data) { apply_pending_tutorial(true); return; }
     if (data->front().empty()) throw std::runtime_error("Informe um título.");
     g.title = data->at(0);
     g.kind = kinds.at(index_of(labels, data->at(1)));
@@ -1822,7 +2955,7 @@ void App::configure_graph(const Graph* editing) {
     g.log_x = (axes & 1) != 0;
     g.log_y = (axes & 2) != 0;
     g.error = static_cast<ErrorBars>(index_of(err, data->at(5)));
-    g.legend = data->at(6) == L"Sim";
+    const bool chosen_legend = data->at(6) == L"Sim";
     g.fit = ids.at(index_of(fits, data->at(7)));
     const auto read_range = [&](std::size_t first, bool log) -> std::optional<AxisRange> {
         const auto read = [&](std::size_t position) {
@@ -1841,8 +2974,19 @@ void App::configure_graph(const Graph* editing) {
     g.x_range = read_range(8, g.log_x);
     g.y_range = read_range(11, g.log_y);
     g.band = static_cast<CurveBand>(index_of(bands, data->at(14)));
-    g.palette = static_cast<ColorScheme>(index_of(palettes, data->at(15)));
-    g.grid = data->at(16) == L"Sim";
+    const auto chosen_palette = static_cast<ColorScheme>(index_of(palettes, data->at(15)));
+    const bool chosen_grid = data->at(16) == L"Sim";
+    const auto chosen_preset = preset_values.at(index_of(preset_labels, data->at(17)));
+    if (chosen_preset != initial_preset) {
+        apply_graph_preset(g, chosen_preset);
+        if (chosen_legend != initial_legend) g.legend = chosen_legend;
+        if (chosen_palette != initial_palette) g.palette = chosen_palette;
+        if (chosen_grid != initial_grid) g.grid = chosen_grid;
+    } else {
+        g.legend = chosen_legend;
+        g.palette = chosen_palette;
+        g.grid = chosen_grid;
+    }
     const auto* linked = project.find_analysis(g.fit);
     const auto method = linked ? static_cast<Method>(linked->method) : Method::describe;
     if (g.band != CurveBand::none && (!is_polynomial_fit(method) ||
@@ -1850,7 +2994,7 @@ void App::configure_graph(const Graph* editing) {
         throw std::runtime_error("Para exibir uma faixa, vincule uma regressão linear ou polinomial a um gráfico XY.");
     }
     if (const auto expected = linked_plot_method(g.kind)) {
-        if ((g.kind != PlotKind::histogram || linked) && method != *expected) {
+        if ((g.kind != PlotKind::histogram && g.kind != PlotKind::qq_plot || linked) && method != *expected) {
             throw std::runtime_error("Vincule uma análise do mesmo tipo ao gráfico.");
         }
     } else if (linked && (!is_fit(method) || (g.kind != PlotKind::scatter && g.kind != PlotKind::line))) {
@@ -1885,13 +3029,14 @@ void App::configure_graph(const Graph* editing) {
     checkpoint();
     if (!editing) { g.id = project.id(); project.graphs.push_back(g); }
     else for (auto& existing : project.graphs) if (existing.id == g.id) existing = g;
-    pane = Graphs;
-    record_id = g.id;
+    switch_pane(Graphs, g.id);
+    start_chart_animation();
     refresh();
 }
 
 void App::configure_layout(const Layout* editing) {
     if (project.graphs.empty()) throw std::runtime_error("Crie um gráfico antes de montar o painel.");
+    pending_tutorial = nullptr;
     Layout p = editing ? *editing : Layout{0, L"Painel " + std::to_wstring(project.layouts.size() + 1)};
     std::vector<std::size_t> selected;
     std::wstring lookup;
@@ -1903,18 +3048,25 @@ void App::configure_layout(const Layout* editing) {
     }
     const auto values = form(hwnd, font, L"Propriedades do painel",
         {{L"Título", p.title}, {L"Colunas", std::to_wstring(p.columns), {L"1", L"2", L"3", L"4"}},
-         {L"Gráficos (posições)", indices_text(selected)}, {L"Lista de gráficos", lookup}});
-    if (!values) return;
+         {L"Gráficos (posições)", indices_text(selected)}, {L"Lista de gráficos", lookup}},
+        std::nullopt, bold,
+        [](const std::vector<HWND>&) { return std::pair{TutorialCategory::layout, 0u}; },
+        &pending_tutorial);
+    if (!values) { apply_pending_tutorial(true); return; }
     if (values->front().empty()) throw std::runtime_error("Informe um título.");
     p.title = values->front();
-    p.columns = std::stoul(values->at(1));
+    const auto cols_val = number(values->at(1));
+    if (!cols_val || *cols_val < 1. || *cols_val > 4. || std::trunc(*cols_val) != *cols_val) {
+        throw std::runtime_error("Escolha entre 1 e 4 colunas para o painel.");
+    }
+    p.columns = static_cast<std::uint32_t>(*cols_val);
     p.graphs.clear();
     for (auto index : indexed(values->at(2), project.graphs.size())) p.graphs.push_back(project.graphs[index].id);
     checkpoint();
     if (!editing) { p.id = project.id(); project.layouts.push_back(p); }
     else for (auto& existing : project.layouts) if (existing.id == p.id) existing = p;
-    pane = Layouts;
-    record_id = p.id;
+    switch_pane(Layouts, p.id);
+    start_chart_animation();
     refresh();
 }
 
@@ -1937,17 +3089,18 @@ void App::import_data() {
             options->at(3) == L"Sim", marks[index_of(delimiters, options->at(2))]));
     }
     checkpoint();
-    table_index = project.tables.size();
+    table_index = static_cast<int>(project.tables.size());
     for (auto& t : imported) { t.id = project.id(); project.tables.push_back(std::move(t)); }
     row = col = 0;
-    pane = Data;
+    switch_pane(Data, 0);
     refresh_table_list();
     refresh();
+    if (table()) start_row_highlight(0, std::min<std::size_t>(table()->rows.size(), 50));
     set_status(std::to_wstring(imported.size()) + L" tabela(s) importada(s) · " + file.filename().wstring());
 }
 
 void App::execute_batch() {
-    const auto file = choose_file(hwnd, false, L"Script Prism\0*.pzc\0Texto\0*.txt\0\0", L"pzc");
+    const auto file = choose_file(hwnd, false, L"Script de lote (.pzc)\0*.pzc\0Texto\0*.txt\0\0", L"pzc");
     if (file.empty()) return;
     auto batch = run_script(project, file, path);
     write_script_files(batch);
@@ -2071,8 +3224,8 @@ void App::handle(int id) {
             checkpoint();
             const auto copied = project.duplicate_table(source, id == Command::duplicate_family, L"Cópia de ");
             table_index = static_cast<int>(project.find_table(copied) - project.tables.data());
-            pane = Data;
             row = col = 0;
+            switch_pane(Data, 0);
             refresh_table_list();
             refresh();
         }
@@ -2081,6 +3234,15 @@ void App::handle(int id) {
     case Command::edit_transform: configure_transform(true); break;
     case Command::simulate_data: configure_simulation(false); break;
     case Command::regenerate_data: regenerate_current_simulation(); break;
+    case Command::util_transpose: utility_transpose(); break;
+    case Command::util_sort: utility_sort(); break;
+    case Command::util_reverse: utility_reverse(); break;
+    case Command::util_prune: utility_prune(); break;
+    case Command::util_remove_baseline: utility_remove_baseline(); break;
+    case Command::util_create_series: utility_create_series(); break;
+    case Command::clean_outliers: generate_clean_outliers_table(); break;
+    case Command::customize_presets: configure_presets(); break;
+    case Command::show_tutorials: open_tutorials(); break;
     case Command::add_column: configure_column(false); break;
     case Command::edit_column: configure_column(true); break;
     case Command::delete_table:
@@ -2109,11 +3271,13 @@ void App::handle(int id) {
         require_editable_table();
         if (table() && !table()->at(row, col).text.empty()) {
             checkpoint(true); auto& cell = table()->edit(row, col); cell.excluded = !cell.excluded; refresh();
+            start_row_highlight(row, row + 1);
         }
         break;
     case Command::edit_cell: apply(); break;
-    case Command::copy_cells: clipboard(true); break;
-    case Command::paste_cells: clipboard(false); break;
+    case Command::copy_cells: clipboard(true, false); break;
+    case Command::paste_cells: clipboard(false, false); break;
+    case Command::paste_transpose: clipboard(false, true); break;
     case Command::add_analysis: configure_analysis(nullptr); break;
     case Command::add_graph: configure_graph(nullptr); break;
     case Command::add_layout: configure_layout(nullptr); break;
@@ -2133,10 +3297,10 @@ void App::handle(int id) {
         break;
     case Command::export_csv: export_data(); break;
     case Command::export_pzfx: {
-        const auto target = choose_file(hwnd, true, L"Prism XML (*.pzfx)\0*.pzfx\0\0", L"pzfx");
+        const auto target = choose_file(hwnd, true, L"XML científico (.pzfx)\0*.pzfx\0\0", L"pzfx");
         if (!target.empty()) {
             export_prism_xml(target, project);
-            set_status(L"Projeto exportado para Prism XML · " + target.filename().wstring());
+            set_status(L"Projeto exportado para XML (.pzfx) · " + target.filename().wstring());
         }
         break;
     }
@@ -2164,11 +3328,13 @@ void App::handle(int id) {
         }
         break;
     case Command::about:
-        MessageBoxW(hwnd, L"Graphium\nAnálise de dados e figuras científicas\nImplementação nativa em C++.",
+        MessageBoxW(hwnd, L"Graphium\nAnálise de dados e figuras científicas\nImplementação nativa em C++20.",
                     L"Sobre Graphium", MB_OK | MB_ICONINFORMATION);
         break;
     case view_data: case view_results: case view_graphs: case view_layouts:
-        pane = static_cast<Pane>(id - view_data); record_id = 0; refresh(); break;
+        switch_pane(static_cast<Pane>(id - view_data), 0);
+        refresh();
+        break;
     }
 }
 
@@ -2189,18 +3355,40 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
         case WM_GETMINMAXINFO:
             reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize = {890, 560};
             return 0;
+        case WM_TIMER:
+            if (w == App::animation_timer_id) {
+                const auto now = GetTickCount64();
+                const bool nav_was = app->animations.nav_indicator.active;
+                const bool hov_was = app->animations.hover_tint.active;
+                const bool chart_was = app->animations.chart_reveal.active;
+                const bool tbl_was = app->animations.table_highlight.active;
+                const bool still = app->animations.tick(now);
+                if (nav_was || hov_was) InvalidateRect(app->navigation, nullptr, FALSE);
+                if (chart_was && (app->pane == Graphs || app->pane == Layouts)) InvalidateRect(app->canvas, nullptr, FALSE);
+                if (tbl_was && app->pane == Data && app->animations.highlight_row_end > app->animations.highlight_row_begin) {
+                    ListView_RedrawItems(app->report, static_cast<int>(app->animations.highlight_row_begin),
+                                         static_cast<int>(app->animations.highlight_row_end - 1));
+                }
+                if (!still && app->timer_running) {
+                    KillTimer(hwnd, App::animation_timer_id);
+                    app->timer_running = false;
+                }
+                return 0;
+            }
+            break;
         case WM_ERASEBKGND: {
             RECT area{};
             GetClientRect(hwnd, &area);
             const auto dc = reinterpret_cast<HDC>(w);
+            const LONG rw = app->ui_metrics().rail_width;
             FillRect(dc, &area, app->bg);
-            const RECT rail_area{0, 0, rail_width, area.bottom};
+            const RECT rail_area{0, 0, rw, area.bottom};
             FillRect(dc, &rail_area, app->sidebar);
-            fill(dc, {rail_width - 1, 0, rail_width, area.bottom}, rule);
-            fill(dc, {18, 142, rail_width - 18, 143}, rule);
-            fill(dc, {rail_width + 24, 119, area.right - 24, 120}, rule);
-            fill(dc, {rail_width + 24, area.bottom - 37, area.right - 24, area.bottom - 36}, rule);
-            outline(dc, {rail_width + 23, 179, area.right - 23, area.bottom - 40}, rule);
+            fill(dc, {rw - 1, 0, rw, area.bottom}, rule);
+            fill(dc, {18, 142, rw - 18, 143}, rule);
+            fill(dc, {rw + 24, 119, area.right - 24, 120}, rule);
+            fill(dc, {rw + 24, area.bottom - 37, area.right - 24, area.bottom - 36}, rule);
+            outline(dc, {rw + 23, 179, area.right - 23, area.bottom - 40}, rule);
             return 1;
         }
         case WM_DRAWITEM: {
@@ -2223,15 +3411,17 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
         }
         case WM_COMMAND:
             if (LOWORD(w) == tables_control && HIWORD(w) == LBN_SELCHANGE) {
-                app->table_index = SendMessageW(app->table_list, LB_GETCURSEL, 0, 0);
+                app->table_index = static_cast<int>(SendMessageW(app->table_list, LB_GETCURSEL, 0, 0));
                 app->row = app->col = 0;
                 app->record_id = 0;
-                if (app->pane == Layouts) app->pane = Data;
+                if (app->pane == Layouts) app->switch_pane(Data, 0);
+                if (app->pane == Graphs) app->start_chart_animation();
                 app->refresh();
             } else if (LOWORD(w) == records_control && HIWORD(w) == CBN_SELCHANGE) {
                 const auto i = SendMessageW(app->record_list, CB_GETCURSEL, 0, 0);
                 if (i >= 0 && static_cast<std::size_t>(i) < app->record_ids.size()) {
                     app->record_id = app->record_ids[i];
+                    if (app->pane == Graphs || app->pane == Layouts) app->start_chart_animation();
                     app->select_record();
                 }
             } else if (LOWORD(w) != cell_control) app->handle(LOWORD(w));
@@ -2241,6 +3431,33 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
             if (header->hwndFrom == app->navigation && header->code == TCN_SELCHANGE) {
                 const auto tab = TabCtrl_GetCurSel(app->navigation);
                 if (tab >= Data && tab <= Layouts) app->handle(view_data + tab);
+                return 0;
+            }
+            if (header->hwndFrom == app->report && header->code == LVN_GETDISPINFOW) {
+                auto* disp = reinterpret_cast<NMLVDISPINFOW*>(l);
+                if ((disp->item.mask & LVIF_TEXT) && disp->item.pszText && disp->item.cchTextMax > 0 &&
+                    disp->item.iItem >= 0 && disp->item.iSubItem >= 0) {
+                    std::wstring value;
+                    const auto r = static_cast<std::size_t>(disp->item.iItem);
+                    const auto c = static_cast<std::size_t>(disp->item.iSubItem);
+                    if (app->pane == Data) {
+                        if (const auto* t = app->table()) {
+                            if (c == 0) value = std::to_wstring(r + 1);
+                            else if (c - 1 < t->columns.size()) {
+                                const auto& cell = t->at(r, c - 1);
+                                value = (cell.excluded ? L"× " : L"") + cell.text;
+                            }
+                        }
+                    } else if (app->pane == Results) {
+                        if (r < app->grid_rows.size() && c < app->grid_rows[r].size()) {
+                            value = app->grid_rows[r][c];
+                        }
+                    }
+                    const std::size_t cap = static_cast<std::size_t>(disp->item.cchTextMax - 1);
+                    const std::size_t n = std::min(value.size(), cap);
+                    if (n > 0) std::wmemcpy(disp->item.pszText, value.data(), n);
+                    disp->item.pszText[n] = L'\0';
+                }
                 return 0;
             }
             if (header->hwndFrom == app->report && header->code == NM_CUSTOMDRAW) {
@@ -2270,8 +3487,20 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT event, WPARAM w, LPARAM l) {
         }
         case WM_CLOSE: if (app->can_leave()) DestroyWindow(hwnd); return 0;
         case WM_DESTROY:
-            for (auto font : {app->font, app->bold, app->large, app->display_font}) DeleteObject(font);
-            for (auto brush : {app->bg, app->sidebar}) DeleteObject(brush);
+            if (app->timer_running) {
+                KillTimer(hwnd, App::animation_timer_id);
+                app->timer_running = false;
+            }
+            for (auto* f : {&app->font, &app->bold, &app->large, &app->display_font}) {
+                if (*f) { DeleteObject(*f); *f = nullptr; }
+            }
+            for (auto* b : {&app->bg, &app->sidebar}) {
+                if (*b) { DeleteObject(*b); *b = nullptr; }
+            }
+            if (app->grid_images) {
+                ImageList_Destroy(app->grid_images);
+                app->grid_images = nullptr;
+            }
             PostQuitMessage(0);
             return 0;
         }
@@ -2369,6 +3598,9 @@ int start(HINSTANCE instance, int show, const wchar_t* cli) {
         register_class(instance, form_proc, dialog_class, reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
         register_class(instance, method_proc, method_class, reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
         register_class(instance, table_picker_proc, table_picker_class, reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
+        register_class(instance, tutorial_browser_proc, tutorial_browser_class,
+                       reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
+        register_class(instance, tutorial_detail_proc, tutorial_detail_class, reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
         App app;
         const auto hwnd = CreateWindowExW(0, window_class, L"Graphium", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, 1220, 815, nullptr, nullptr, instance, &app);
@@ -2384,7 +3616,8 @@ int start(HINSTANCE instance, int show, const wchar_t* cli) {
             {FVIRTKEY | FCONTROL, 'N', new_project}, {FVIRTKEY | FCONTROL, 'O', open_project},
             {FVIRTKEY | FCONTROL, 'S', save}, {FVIRTKEY | FCONTROL, 'I', import_file},
             {FVIRTKEY | FCONTROL, 'Z', undo}, {FVIRTKEY | FCONTROL, 'Y', redo},
-            {FVIRTKEY | FCONTROL, 'C', copy_cells}, {FVIRTKEY | FCONTROL, 'V', paste_cells}
+            {FVIRTKEY | FCONTROL, 'C', copy_cells}, {FVIRTKEY | FCONTROL, 'V', paste_cells},
+            {FVIRTKEY, VK_F1, show_tutorials}
         };
         const auto accelerators = CreateAcceleratorTableW(shortcuts, std::size(shortcuts));
         MSG msg{};

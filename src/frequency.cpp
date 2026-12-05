@@ -53,14 +53,16 @@ double automatic_width(const std::vector<MeasuredSeries>& series, double minimum
         integers = integers && std::all_of(data.observations.begin(), data.observations.end(),
                                            [](double value) { return std::trunc(value) == value; });
     }
-    if (width == 0.) {
+    if (!std::isfinite(width) || width == 0.) {
         const auto amplitude = std::max(std::abs(minimum), std::abs(maximum));
-        width = minimum != maximum ? maximum / 2. - minimum / 2. :
+        const auto half_span = maximum / 2. - minimum / 2.;
+        width = minimum != maximum ? (std::isfinite(half_span) ? half_span : maximum / 4. - minimum / 4.) :
                                      std::max(1., amplitude * std::numeric_limits<double>::epsilon());
         if (width == 0.) width = maximum - minimum;
+        if (!std::isfinite(width) || !(width > 0.)) width = 1.;
     }
     const auto decade = std::pow(10., std::floor(std::log10(width)));
-    if (decade > 0.) {
+    if (std::isfinite(decade) && decade > 0.) {
         const auto mantissa = width / decade;
         width = (mantissa >= 5. ? 5. : mantissa >= 2. ? 2. : 1.) * decade;
     }
@@ -105,6 +107,9 @@ void binned_distribution(FrequencyDistribution& result, std::vector<MeasuredSeri
                          double maximum, const FrequencyOptions& options) {
     const bool automatic = options.binning == FrequencyBinning::automatic;
     result.width = automatic ? automatic_width(series, minimum, maximum) : options.width;
+    if (!std::isfinite(result.width) || !(result.width > 0.)) {
+        throw std::runtime_error("Largura de classe inválida para a distribuição de frequências.");
+    }
     const auto width = static_cast<long double>(result.width);
     auto first = static_cast<long double>(options.first_center);
     if (automatic) {
@@ -115,7 +120,7 @@ void binned_distribution(FrequencyDistribution& result, std::vector<MeasuredSeri
         return std::floor((static_cast<long double>(value) - first) / width + .5L);
     };
     const auto last = bin(options.last_center.value_or(maximum));
-    if (last < 0.) throw std::runtime_error("Nenhum valor está dentro das classes solicitadas.");
+    if (!std::isfinite(last) || last < 0.) throw std::runtime_error("Nenhum valor está dentro das classes solicitadas.");
     ensure_capacity(series.size(), last + 1.);
     const auto count = static_cast<std::size_t>(last) + 1;
     for (std::size_t b = 0; b < count; ++b) {
@@ -130,7 +135,7 @@ void binned_distribution(FrequencyDistribution& result, std::vector<MeasuredSeri
         std::vector<std::size_t> counts(count);
         for (auto value : data.observations) {
             const auto position = bin(value);
-            if (position < 0. || position >= count) ++output.omitted;
+            if (!std::isfinite(position) || position < 0. || position >= count) ++output.omitted;
             else {
                 ++counts[static_cast<std::size_t>(position)];
                 ++output.included;

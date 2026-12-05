@@ -2,17 +2,24 @@
 #include "script.hpp"
 #include "equation.hpp"
 #include "frequency.hpp"
+#include "analysis_extra.hpp"
+#include "tutorial.hpp"
+#include "presets.hpp"
+#include "animation.hpp"
 #include <gdiplus.h>
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <iostream>
 #include <numbers>
+#include <set>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_set>
 
 using namespace graphium;
 
@@ -1904,6 +1911,47 @@ void test_installation(const std::filesystem::path& root) {
     check(files == 59 && count == 59, "unexpected Prism 8.0.2 sample import count");
     for (auto n : families) check(n > 0, "missing table family");
     std::cout << "Imported 59 Prism sample files across all eight table families.\n";
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+        if (!entry.is_regular_file() || entry.path().extension() != L".xml" || entry.path().filename() == L"order.xml") continue;
+        const auto imported = import_prism(entry.path());
+        for (const auto& sample : imported) {
+            check(!sample.columns.empty() && !sample.rows.empty(), "imported sample table was empty");
+            Project p;
+            auto t = sample;
+            t.id = p.id();
+            p.tables.push_back(t);
+            const auto vcols = t.value_columns();
+            for (const auto method : compatible_methods(t.kind)) {
+                Analysis cmd{p.id(), t.id, L"Exhaustive", static_cast<unsigned>(method), vcols};
+                const auto def_n = default_column_count(method, vcols.size());
+                if (cmd.columns.size() > def_n) cmd.columns.resize(def_n);
+                if (method == Method::competitive_inhibition) cmd.fixed_parameters[3] = 1.0;
+                if (method == Method::repeated_three_way || method == Method::mixed_three_way) cmd.parameter = 1.0;
+                try {
+                    const auto res = analyze(t, cmd);
+                    check(!res.headings.empty(), "analysis returned empty headings");
+                } catch (const std::runtime_error&) {
+                    // Expected domain precondition rejections on incompatible sample data semantics.
+                }
+            }
+            bool any_plot_ok = false;
+            for (const auto plot : compatible_plots(t.kind)) {
+                Graph g{p.id(), t.id, L"Sample Plot", plot};
+                if (linked_plot_method(plot)) {
+                    const auto m = *linked_plot_method(plot);
+                    auto cols = vcols;
+                    const auto def_n = default_column_count(m, cols.size());
+                    if (cols.size() > def_n) cols.resize(def_n);
+                    Analysis linked{p.id(), t.id, L"Linked", static_cast<unsigned>(m), std::move(cols)};
+                    p.analyses.push_back(linked);
+                    g.fit = linked.id;
+                }
+                const auto fig = draw_graph(p, g, 800, 520);
+                if (fig.shapes.size() > 1) any_plot_ok = true;
+            }
+            check(any_plot_ok, "no compatible plot rendered shapes for sample table");
+        }
+    }
     const auto one_way = import_prism(root / L"Column" / L"One-way ANOVA -  Ordinary.xml").front();
     Analysis posthoc{0, one_way.id, L"Comparações", static_cast<unsigned>(Method::anova), one_way.value_columns()};
     auto posthoc_ranks = posthoc;
@@ -2192,6 +2240,1147 @@ void test_installation(const std::filesystem::path& root) {
     if (std::filesystem::is_regular_file(simulation_script)) test_monte_carlo(&simulation_script);
 }
 
+void test_robustness() {
+    // 1. initial_curve(dose_response) with all X = 0
+    {
+        auto t = new_table(L"ZeroDose", TableKind::xy);
+        t.rows = {{{L"0"}, {L"10"}, {}}, {{L"0"}, {L"20"}, {}}, {{L"0"}, {L"30"}, {}}, {{L"0"}, {L"40"}, {}}};
+        bool threw = false;
+        try {
+            calculate(t, Method::dose_response, {1});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "dose_response with all X=0 must throw std::runtime_error");
+    }
+
+    // 2. peak_initial zero-span peaks (identical X or zero amplitude span)
+    {
+        auto t = new_table(L"ZeroSpanPeak", TableKind::xy);
+        t.rows = {{{L"1"}, {L"5"}, {}}, {{L"2"}, {L"5"}, {}}, {{L"3"}, {L"5"}, {}}, {{L"4"}, {L"5"}, {}}, {{L"5"}, {L"5"}, {}}};
+        try {
+            const auto g = calculate(t, Method::gaussian, {1});
+            check(!g.rows.empty(), "gaussian on flat line returned empty");
+        } catch (const std::runtime_error&) {
+        }
+        auto single_peak = new_table(L"NarrowPeak", TableKind::xy);
+        single_peak.rows = {{{L"1"}, {L"0"}, {}}, {{L"2"}, {L"10"}, {}}, {{L"3"}, {L"0"}, {}},
+                            {{L"4"}, {L"0"}, {}}, {{L"5"}, {L"0"}, {}}};
+        const auto narrow = calculate(single_peak, Method::gaussian, {1});
+        for (const auto& r : narrow.rows) {
+            check(r[2].find(L"∞") == std::wstring::npos && r[2] != L"—", "zero-span peak produced Inf or NaN");
+        }
+    }
+
+    // 3. mixed_profile zero variance
+    {
+        auto t = new_table(L"ZeroVarMixed", TableKind::column);
+        t.add_column({L"C"});
+        t.rows = {{{L"10"}, {L"10"}, {L"10"}}, {{L"10"}, {L"10"}, {L"10"}}, {{L"10"}, {L"10"}, {L"10"}}};
+        const auto res = calculate(t, Method::mixed_one_way, {0, 1, 2});
+        check(!res.rows.empty(), "mixed_one_way zero variance failed");
+        for (const auto& r : res.rows) {
+            check(r[1].find(L"∞") == std::wstring::npos, "mixed_one_way zero variance produced Inf");
+        }
+    }
+
+    // 4. equilibrate / weighted_step singular/NaN inputs
+    {
+        auto t = new_table(L"SingularFit", TableKind::xy);
+        t.rows = {{{L"1"}, {L"1"}, {}}, {{L"1"}, {L"1"}, {}}, {{L"1"}, {L"1"}, {}}, {{L"1"}, {L"1"}, {}}};
+        try {
+            calculate(t, Method::exponential_decay, {1});
+        } catch (const std::runtime_error&) {
+        }
+        auto extreme = new_table(L"ExtremeFit", TableKind::xy);
+        extreme.rows = {{{L"0"}, {L"1e150"}, {}}, {{L"1"}, {L"1e150"}, {}}, {{L"2"}, {L"1e150"}, {}}, {{L"3"}, {L"1e150"}, {}}};
+        try {
+            calculate(extreme, Method::exponential_decay, {1});
+        } catch (const std::runtime_error&) {
+        }
+    }
+
+    // 5. plot.cpp edge cases: axis_ticks, summarize_violin outlier, export_raster scales, paint_figure 0x0 and offscreen DC
+    {
+        Project p;
+        auto col = new_table(L"Constant", TableKind::column);
+        col.id = p.id();
+        col.columns.resize(1);
+        for (int i = 0; i < 100; ++i) col.rows.push_back({{L"5.0"}});
+        col.rows.push_back({{L"5.000000000001"}}); // + 1e-12 outlier
+        p.tables.push_back(col);
+        Graph g{p.id(), col.id, L"Violin", PlotKind::violin};
+        const auto vf = draw_graph(p, g, 800, 500);
+        check(vf.shapes.size() > 5, "violin with 100 identical points + 1e-12 outlier failed");
+        for (const auto& s : vf.shapes) {
+            check(std::isfinite(s.x) && std::isfinite(s.y) && std::isfinite(s.a) && std::isfinite(s.b),
+                  "violin produced non-finite coordinates");
+        }
+
+        // Equal / inverted / extreme bounds
+        check(!valid_axis_range({5., 5.}, false), "equal axis range accepted");
+        check(!valid_axis_range({10., 2.}, false), "inverted axis range accepted");
+        check(!valid_axis_range({-1e308, 1e308}, false), "overflowing axis range accepted");
+        check(!valid_axis_range({std::numeric_limits<double>::quiet_NaN(), 1.}, false), "NaN axis range accepted");
+
+        auto eq_t = new_table(L"EqXY", TableKind::xy);
+        eq_t.id = p.id();
+        eq_t.rows = {{{L"3"}, {L"7"}, {}}, {{L"3"}, {L"7"}, {}}};
+        p.tables.push_back(eq_t);
+        Graph sg{p.id(), eq_t.id, L"EqualPoints", PlotKind::scatter};
+        const auto sf = draw_graph(p, sg, 600, 400);
+        check(sf.shapes.size() > 4, "scatter with identical X/Y failed");
+
+        WorkingFiles work;
+        for (double bad_scale : {1e9, -1., 0., std::numeric_limits<double>::quiet_NaN(), 101.}) {
+            bool threw = false;
+            try {
+                export_raster(work.path / L"bad.png", sf, RasterFormat::png, 96, bad_scale);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            check(threw, "export_raster accepted invalid scale");
+        }
+
+        // paint_figure on 0x0 and valid offscreen DC
+        HDC mem = CreateCompatibleDC(nullptr);
+        check(mem != nullptr, "CreateCompatibleDC failed");
+        Figure empty{0, 0};
+        paint_figure(mem, empty);
+        HBITMAP bmp = CreateCompatibleBitmap(mem, 400, 300);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        paint_figure(mem, sf);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+    }
+
+    // 6. equation.cpp & frequency.cpp
+    {
+        Equation ode(L"Y' = -1000 * Y + 0 * Y[0]", EquationType::differential, 0.);
+        const std::array<double, 2> coords{0., 1e-16};
+        const std::array<double, 1> params{1.};
+        const auto vals = ode.values(coords, params);
+        check(vals.size() == 2 && std::isfinite(vals[0]) && std::isfinite(vals[1]),
+              "integrate_to tiny step failed");
+
+        Equation impl(L"Y = SQRT(-1) + 0 * Y", EquationType::implicit_value);
+        const std::array<double, 1> x1{1.};
+        const auto ivals = impl.values(x1, {});
+        check(ivals.size() == 1 && std::isnan(ivals[0]), "solve_implicit NaN residual did not return NaN cleanly");
+
+        auto ft = new_table(L"Freq", TableKind::column);
+        ft.columns.resize(1);
+        ft.rows = {{{L"1"}}, {{L"2"}}, {{L"3"}}};
+        for (double bad_w : {0., -1., std::numeric_limits<double>::quiet_NaN()}) {
+            bool threw = false;
+            try {
+                FrequencyOptions opts;
+                opts.binning = FrequencyBinning::fixed;
+                opts.width = bad_w;
+                frequency_distribution(ft, {0}, opts);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            check(threw, "frequency_distribution accepted non-positive width");
+        }
+        bool huge_threw = false;
+        try {
+            FrequencyOptions opts;
+            opts.binning = FrequencyBinning::fixed;
+            opts.width = 1.;
+            opts.first_center = 0.;
+            opts.last_center = 1e12;
+            frequency_distribution(ft, {0}, opts);
+        } catch (const std::runtime_error&) {
+            huge_threw = true;
+        }
+        check(huge_threw, "frequency_distribution accepted huge last_center");
+    }
+
+    // 7. project.cpp: corrupted method ID, oversized dimensions, GRAPHM16 compatibility, GRAPHM17 roundtrip
+    {
+        WorkingFiles work;
+        Project p;
+        auto t = new_table(L"Dados", TableKind::column);
+        t.id = p.id();
+        t.rows = {{{L"1"}, {L"2"}}, {{L"3"}, {L"4"}}, {{L"5"}, {L"6"}}};
+        p.tables.push_back(t);
+        const auto t_id = t.id;
+
+        Table tr;
+        tr.id = p.id();
+        tr.name = L"CumSum";
+        tr.transform = TableTransform{t_id, TransformOperation::cumulative_sum, TransformTarget::values, 1.};
+        calculate_transform(tr, t);
+        p.tables.push_back(tr);
+
+        Analysis a{p.id(), t_id, L"ANOVA SNK", static_cast<unsigned>(Method::anova), {0, 1}};
+        a.comparisons = ComparisonOptions{ComparisonTest::newman_keuls};
+        p.analyses.push_back(a);
+
+        Graph g{p.id(), t_id, L"Horiz", PlotKind::horizontal_bars};
+        g.preset = GraphPresetKind::presentation_contrast;
+        g.stroke_width = 2.2f;
+        g.marker_radius = 4.2f;
+        g.title_size = 21;
+        p.graphs.push_back(g);
+
+        const auto v17_path = work.path / L"v17.graphium";
+        save_project(v17_path, p);
+        const auto loaded = load_project(v17_path);
+        check(loaded.tables[1].transform && loaded.tables[1].transform->operation == TransformOperation::cumulative_sum,
+              "GRAPHM17 transform roundtrip failed");
+        check(loaded.analyses[0].comparisons && loaded.analyses[0].comparisons->test == ComparisonTest::newman_keuls,
+              "GRAPHM17 Newman-Keuls roundtrip failed");
+        check(loaded.graphs[0].kind == PlotKind::horizontal_bars &&
+              loaded.graphs[0].preset == GraphPresetKind::presentation_contrast &&
+              std::abs(loaded.graphs[0].stroke_width - 2.2f) < 1e-5f &&
+              std::abs(loaded.graphs[0].marker_radius - 4.2f) < 1e-5f &&
+              loaded.graphs[0].title_size == 21,
+              "GRAPHM17 Graph preset fields roundtrip failed");
+
+        // Corrupted method ID
+        {
+            std::ifstream in(v17_path, std::ios::binary);
+            std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            // Find the method ordinal (Method::anova == 5) or build a minimal corrupted GRAPHM17 file
+            std::string corrupt = "GRAPHM17";
+            auto put_u32 = [&](std::uint32_t v) {
+                for (int s = 0; s < 32; s += 8) corrupt.push_back(static_cast<char>(v >> s));
+            };
+            auto put_str = [&](std::string_view s) { put_u32(static_cast<std::uint32_t>(s.size())); corrupt += s; };
+            put_str("P"); put_u32(10);
+            put_u32(1); // 1 table
+            put_u32(1); put_str("T"); put_u32(1); put_str(""); put_u32(0);
+            put_u32(1); put_str("A"); put_u32(0); put_str("");
+            put_u32(1); put_str("1"); put_u32(0);
+            put_u32(1); // 1 analysis
+            put_u32(2); put_u32(1); put_str("Bad"); put_u32(999999u);
+            put_u32(1); put_u32(0); put_str("0");
+            const auto bad_path = work.path / L"corrupt.graphium";
+            write_text(bad_path, corrupt);
+            bool threw = false;
+            try {
+                load_project(bad_path);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            check(threw, "corrupted method ID must throw std::runtime_error");
+        }
+
+        // Oversized table dimensions fail validate()
+        {
+            Project big;
+            Table bt;
+            bt.id = big.id();
+            bt.name = L"Oversized";
+            bt.columns.resize(5000, {L"C"});
+            big.tables.push_back(std::move(bt));
+            bool threw = false;
+            try {
+                save_project(work.path / L"big.graphium", big);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            check(threw, "oversized table dimensions must fail validate()");
+        }
+
+        // GRAPHM16 backward compatibility
+        {
+            std::string v16 = "GRAPHM16";
+            auto put_u32 = [&](std::uint32_t v) {
+                for (int s = 0; s < 32; s += 8) v16.push_back(static_cast<char>(v >> s));
+            };
+            auto put_str = [&](std::string_view s) { put_u32(static_cast<std::uint32_t>(s.size())); v16 += s; };
+            put_str("Legacy16"); put_u32(5);
+            put_u32(1); // 1 table
+            put_u32(1); put_str("T"); put_u32(1); put_str(""); put_u32(0);
+            put_u32(1); put_str("A"); put_u32(0); put_str("");
+            put_u32(1); put_str("4"); put_u32(0);
+            put_u32(0); // 0 analyses
+            put_u32(1); // 1 graph
+            put_u32(2); put_u32(1); put_str("G16"); put_u32(static_cast<std::uint32_t>(PlotKind::dots));
+            put_str(""); put_str(""); put_u32(2); put_u32(1); put_u32(0); put_u32(0); put_u32(0);
+            put_u32(0); put_u32(0); // x_range, y_range absent
+            put_u32(0); // band
+            put_u32(static_cast<std::uint32_t>(ColorScheme::okabe_ito));
+            put_u32(0); // grid = false
+            put_u32(0); // 0 layouts
+            const auto v16_path = work.path / L"v16.graphium";
+            write_text(v16_path, v16);
+            const auto p16 = load_project(v16_path);
+            check(p16.graphs.size() == 1 && p16.graphs[0].palette == ColorScheme::okabe_ito &&
+                  !p16.graphs[0].grid && p16.graphs[0].preset == GraphPresetKind::swiss_scientific &&
+                  std::abs(p16.graphs[0].stroke_width - 1.4f) < 1e-5f,
+                  "GRAPHM16 backward compatibility load mismatch");
+        }
+    }
+}
+
+void test_r2_analyses() {
+    auto expect_throw = [](auto&& fn, const char* msg) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, msg);
+    };
+
+    // 0. Method::describe columns 10..14 (Q1, Q3, IQR, CV%, GeomMean)
+    {
+        auto t = new_table(L"DescribeExt", TableKind::column);
+        t.rows = {{{L"1"}, {L"-1"}}, {{L"2"}, {L"2"}}, {{L"4"}, {L"4"}}, {{L"8"}, {L"8"}}, {{L"16"}, {L"16"}}};
+        const auto desc = calculate(t, Method::describe, {0, 1});
+        check(desc.headings.size() == 15 && desc.headings[10] == L"Q1" && desc.headings[14] == L"Média geométrica",
+              "describe headings 10..14 mismatch");
+        require_close(desc.rows[0][10], 1.5, 1e-8); // Q1 (Weibull percentile at 0.25*(5+1)-1 = 0.5 -> lerp(1,2,0.5)=1.5)
+        require_close(desc.rows[0][11], 12., 1e-8); // Q3 (0.75*(5+1)-1 = 3.5 -> lerp(8,16,0.5)=12)
+        require_close(desc.rows[0][12], 10.5, 1e-8); // IQR
+        require_close(desc.rows[0][14], 4., 1e-8);   // GeomMean of 1,2,4,8,16 = 4
+        check(desc.rows[1][14] == L"—", "geometric mean must be '—' when <= 0 present");
+    }
+
+    // ComparisonTest::newman_keuls
+    {
+        auto t = new_table(L"SNK", TableKind::column);
+        t.add_column({L"C"});
+        t.rows = {{{L"10"}, {L"11"}, {L"25"}}, {{L"12"}, {L"13"}, {L"27"}},
+                  {{L"11"}, {L"12"}, {L"26"}}, {{L"13"}, {L"14"}, {L"28"}}};
+        Analysis cmd{0, t.id, L"SNK", static_cast<unsigned>(Method::anova), {0, 1, 2}};
+        cmd.comparisons = ComparisonOptions{ComparisonTest::newman_keuls};
+        const auto res = analyze(t, cmd);
+        check(res.comparisons && res.comparisons->rows.size() == 3 &&
+              res.comparisons->note.find(L"Newman") != std::wstring::npos &&
+              res.comparisons->headings.size() == 12, // no IC inferior/superior
+              "Newman-Keuls 1-way ANOVA failed");
+        check(number(res.comparisons->rows[1][8]).value() < 0.001, "SNK did not detect A vs C");
+        check(number(res.comparisons->rows[0][8]).value() > 0.05, "SNK falsely flagged A vs B");
+    }
+
+    // 1. normality_tests
+    {
+        auto t = new_table(L"Norm", TableKind::column);
+        t.add_column({L"Const"});
+        t.add_column({L"Small"});
+        const std::array normal_vals{8.2, 9.1, 9.5, 9.8, 10.0, 10.2, 10.5, 10.9, 11.4, 12.1};
+        for (std::size_t i = 0; i < normal_vals.size(); ++i) {
+            t.rows.push_back({{number_text(normal_vals[i])}, {L"5"}, {i < 2 ? L"1" : L""}});
+        }
+        const auto res = calculate(t, Method::normality_tests, {0, 1, 2});
+        check(res.rows.size() == 12 && res.curves.size() == 1, "normality_tests row/curve count mismatch");
+        check(res.rows[0][4] == L"Sim" && res.rows[4][2] == L"N/D" && res.rows[8][2] == L"N/D",
+              "normality_tests normal pass or constant/n<3 handling mismatch");
+        Analysis logn{0, t.id, L"Lognorm", static_cast<unsigned>(Method::normality_tests), {0}, 1.0};
+        const auto lr = analyze(t, logn);
+        check(!lr.curves.empty() && lr.rows[0][4] == L"Sim", "lognormality test failed");
+        t.rows[0][0].text = L"0";
+        const auto nonpos = analyze(t, logn);
+        check(nonpos.rows[0][2] == L"N/D" && nonpos.note.find(L"Y > 0") != std::wstring::npos,
+              "lognormality non-positive handling mismatch");
+    }
+
+    // 2. identify_outliers + create_cleaned_table_without_outliers
+    {
+        auto t = new_table(L"Outliers", TableKind::column);
+        t.columns.resize(1);
+        for (double v : {10.1, 10.2, 9.9, 10.0, 9.8, 10.3, 10.1, 100.0, 200.0}) {
+            t.rows.push_back({{number_text(v)}});
+        }
+        Analysis cmd{0, t.id, L"Out", static_cast<unsigned>(Method::identify_outliers), {0}, 1.0}; // ROUT Q=1%
+        const auto rout = analyze(t, cmd);
+        check(rout.rows.size() >= 3, "ROUT did not detect both outliers");
+        const auto cleaned = create_cleaned_table_without_outliers(t, cmd);
+        check(cleaned.at(7, 0).excluded && cleaned.at(8, 0).excluded && !cleaned.at(0, 0).excluded,
+              "cleaned table did not exclude detected outliers");
+
+        cmd.parameter = -1.0; // Grubbs
+        const auto grubbs = analyze(t, cmd);
+        check(grubbs.rows.size() == 2, "single Grubbs should flag 1 outlier");
+        cmd.parameter = -2.0; // Iterative Grubbs
+        const auto igrubbs = analyze(t, cmd);
+        check(igrubbs.rows.size() == 3, "iterative Grubbs should flag 2 outliers");
+
+        cmd.parameter = 150.0;
+        expect_throw([&] { analyze(t, cmd); }, "ROUT Q=150 must throw");
+        t.rows.resize(2);
+        cmd.parameter = 1.0;
+        expect_throw([&] { analyze(t, cmd); }, "identify_outliers n<3 must throw");
+    }
+
+    // 3. kolmogorov_smirnov_2sample
+    {
+        auto t = new_table(L"KS", TableKind::column);
+        t.add_column({L"Same"});
+        t.rows = {{{L"1"}, {L"10"}, {L"1"}}, {{L"2"}, {L"11"}, {L"2"}},
+                  {{L"3"}, {L"12"}, {L"3"}}, {{L"4"}, {L"13"}, {L"4"}}};
+        const auto diff = calculate(t, Method::kolmogorov_smirnov_2sample, {0, 1});
+        require_close(diff.rows[0][4], 1.0, 1e-8);
+        check(number(diff.rows[0][5]).value() < 0.05, "KS separated samples p >= 0.05");
+        const auto same = calculate(t, Method::kolmogorov_smirnov_2sample, {0, 2});
+        require_close(same.rows[0][4], 0.0, 1e-8);
+        require_close(same.rows[0][5], 1.0, 1e-8);
+        expect_throw([&] { calculate(t, Method::kolmogorov_smirnov_2sample, {0}); }, "KS with 1 column must throw");
+    }
+
+    // 4. ratio_paired_t
+    {
+        auto t = new_table(L"Ratio", TableKind::column);
+        t.rows = {{{L"10"}, {L"20"}}, {{L"15"}, {L"31"}}, {{L"20"}, {L"39"}}, {{L"25"}, {L"50"}}};
+        const auto r = calculate(t, Method::ratio_paired_t, {0, 1});
+        require_close(r.rows[0][2], 2.0, 0.05);
+        check(number(r.rows[0][7]).value() < 0.001, "ratio_paired_t p-value mismatch");
+        t.rows[0][0].text = L"0";
+        expect_throw([&] { calculate(t, Method::ratio_paired_t, {0, 1}); }, "ratio_paired_t must reject <= 0");
+    }
+
+    // 5. brown_forsythe_anova
+    {
+        auto t = new_table(L"BF", TableKind::column);
+        t.add_column({L"C"});
+        t.rows = {{{L"1"}, {L"5"}, {L"12"}}, {{L"2"}, {L"7"}, {L"18"}},
+                  {{L"3"}, {L"9"}, {L"22"}}, {{L"4"}, {L"11"}, {L"28"}}};
+        Analysis cmd{0, t.id, L"BF", static_cast<unsigned>(Method::brown_forsythe_anova), {0, 1, 2}};
+        cmd.comparisons = ComparisonOptions{ComparisonTest::games_howell};
+        const auto bf = analyze(t, cmd);
+        check(bf.rows.size() == 2 && bf.comparisons && bf.comparisons->rows.size() == 3,
+              "Brown-Forsythe ANOVA or Games-Howell failed");
+        check(number(bf.rows[0][5]).value() < 0.01, "Brown-Forsythe ANOVA failed to detect difference");
+        t.rows = {{{L"1"}, {L"2"}, {L"3"}}, {{L"1"}, {L"4"}, {L"5"}}};
+        expect_throw([&] { calculate(t, Method::brown_forsythe_anova, {0, 1, 2}); }, "BF zero variance must throw");
+    }
+
+    // 6. nested_one_way_anova
+    {
+        auto t = new_table(L"Nested", TableKind::nested);
+        t.columns = {{L"Rep", Role::label},
+                     {L"Ctrl · 1", Role::value, L"Ctrl"}, {L"Ctrl · 2", Role::value, L"Ctrl"},
+                     {L"Trat · 1", Role::value, L"Trat"}, {L"Trat · 2", Role::value, L"Trat"}};
+        t.rows = {{{L"1"}, {L"10"}, {L"11"}, {L"20"}, {L"21"}},
+                  {{L"2"}, {L"11"}, {L"12"}, {L"21"}, {L"22"}},
+                  {{L"3"}, {L"10.5"}, {L"11.5"}, {L"20.5"}, {L"21.5"}}};
+        Analysis cmd{0, t.id, L"Nested", static_cast<unsigned>(Method::nested_one_way_anova), t.value_columns()};
+        cmd.comparisons = ComparisonOptions{ComparisonTest::tukey};
+        const auto res = analyze(t, cmd);
+        check(res.rows.size() == 6 && res.comparisons && res.comparisons->rows.size() == 1,
+              "nested_one_way_anova output mismatch");
+        check(number(res.rows[0][5]).value() < 0.01, "nested_one_way_anova did not detect group difference");
+        expect_throw([&] { calculate(t, Method::nested_one_way_anova, {1, 3}); }, "nested with 1 subcol per group must throw");
+    }
+
+    // 7. chi_square_trend & 8. diagnostic_test
+    {
+        auto t = new_table(L"Trend", TableKind::contingency);
+        t.rows = {{{L"Baixo"}, {L"10"}, {L"90"}}, {{L"Médio"}, {L"25"}, {L"75"}}, {{L"Alto"}, {L"50"}, {L"50"}}};
+        const auto tr = calculate(t, Method::chi_square_trend, {1, 2});
+        check(tr.rows.size() == 3 && tr.rows[0][2] == L"1" && number(tr.rows[0][3]).value() < 1e-6,
+              "chi_square_trend failed");
+        auto bad = t;
+        bad.rows[0][1].text = L"1.5";
+        expect_throw([&] { calculate(bad, Method::chi_square_trend, {1, 2}); }, "non-integer contingency must throw");
+
+        auto diag = new_table(L"Diag", TableKind::contingency);
+        diag.rows = {{{L"Pos"}, {L"80"}, {L"10"}}, {{L"Neg"}, {L"20"}, {L"90"}}};
+        const auto dr = calculate(diag, Method::diagnostic_test, {1, 2});
+        require_close(dr.rows[0][1], 0.8, 1e-8); // Sensitivity
+        require_close(dr.rows[1][1], 0.9, 1e-8); // Specificity
+        require_close(dr.rows[6][1], 8.0, 1e-8); // LR+
+        expect_throw([&] { calculate(t, Method::diagnostic_test, {1, 2}); }, "diagnostic_test 3x2 must throw");
+    }
+
+    // 9. parts_goodness_of_fit & 10. binomial_test
+    {
+        auto t = new_table(L"Parts", TableKind::parts);
+        t.add_column({L"Esperado"});
+        t.rows = {{{L"A"}, {L"40"}, {L"0.5"}}, {{L"B"}, {L"20"}, {L"0.5"}}};
+        const auto gof = calculate(t, Method::parts_goodness_of_fit, {1});
+        require_close(gof.rows[0][4], 20. / 3., 1e-6); // (40-30)^2/30 + (20-30)^2/30 = 200/30
+        const auto gof2 = calculate(t, Method::parts_goodness_of_fit, {1, 2});
+        require_close(gof2.rows[0][4], 20. / 3., 1e-6);
+
+        const auto bin = calculate(t, Method::binomial_test, {1});
+        check(number(bin.rows[0][6]).value() < 0.02, "binomial_test failed");
+        Analysis bin_p{0, t.id, L"BinP", static_cast<unsigned>(Method::binomial_test), {1}, 2. / 3.};
+        require_close(analyze(t, bin_p).rows[0][6], 1.0, 1e-6);
+        t.rows.push_back({{L"C"}, {L"10"}, {L"0.1"}});
+        expect_throw([&] { calculate(t, Method::binomial_test, {1}); }, "binomial_test >2 parts rows must throw");
+    }
+
+    // 11. gehan_breslow_wilcoxon & 12. log_rank_trend
+    {
+        auto s = new_table(L"Surv", TableKind::survival);
+        s.add_column({L"C"});
+        s.rows = {
+            {{L"1"}, {L"1"}, {}, {}}, {{L"2"}, {L"1"}, {}, {}}, {{L"3"}, {L"1"}, {}, {}}, {{L"4"}, {L"1"}, {}, {}},
+            {{L"5"}, {L"1"}, {}, {}}, {{L"6"}, {L"1"}, {}, {}},
+            {{L"7"}, {}, {L"1"}, {}}, {{L"8"}, {}, {L"1"}, {}}, {{L"9"}, {}, {L"1"}, {}}, {{L"10"}, {}, {L"1"}, {}},
+            {{L"11"}, {}, {L"0"}, {}}, {{L"12"}, {}, {L"0"}, {}},
+            {{L"13"}, {}, {}, {L"1"}}, {{L"14"}, {}, {}, {L"0"}}, {{L"15"}, {}, {}, {L"0"}},
+            {{L"16"}, {}, {}, {L"0"}}, {{L"17"}, {}, {}, {L"0"}}, {{L"18"}, {}, {}, {L"0"}}
+        };
+        const auto gbw = calculate(s, Method::gehan_breslow_wilcoxon, {1, 2, 3});
+        check(gbw.rows.size() == 1 && number(gbw.rows[0][3]).value() < 0.01, "gehan_breslow_wilcoxon failed");
+        const auto lrt = calculate(s, Method::log_rank_trend, {1, 2, 3});
+        check(lrt.rows.size() == 2 && number(lrt.rows[0][4]).value() < 0.01, "log_rank_trend failed");
+        expect_throw([&] { calculate(s, Method::log_rank_trend, {1, 2}); }, "log_rank_trend <3 groups must throw");
+    }
+
+    // 13. correlation_matrix
+    {
+        auto t = new_table(L"Corr", TableKind::variables);
+        t.rows = {{{L"1"}, {L"2"}, {L"10"}}, {{L"2"}, {L"4"}, {L"8"}},
+                  {{L"3"}, {L"6"}, {L"6"}}, {{L"4"}, {L"8"}, {L"4"}}, {{L"5"}, {L"10"}, {L"2"}}};
+        const auto pearson = calculate(t, Method::correlation_matrix, {0, 1, 2});
+        check(pearson.rows.size() == 3, "correlation_matrix pair count mismatch");
+        require_close(pearson.rows[0][3], 1.0, 1e-8);
+        require_close(pearson.rows[1][3], -1.0, 1e-8);
+        Analysis spear{0, t.id, L"Spearman", static_cast<unsigned>(Method::correlation_matrix), {0, 1, 2}, 1.0};
+        require_close(analyze(t, spear).rows[0][3], 1.0, 1e-8);
+        expect_throw([&] { calculate(t, Method::correlation_matrix, {0}); }, "correlation_matrix 1 col must throw");
+    }
+
+    // 14. compare_linear_slopes & 15. deming_regression
+    {
+        auto t = new_table(L"Slopes", TableKind::xy);
+        t.rows = {{{L"0"}, {L"1"}, {L"2"}}, {{L"1"}, {L"3"}, {L"7"}},
+                  {{L"2"}, {L"5"}, {L"12"}}, {{L"3"}, {L"7.1"}, {L"17.1"}}};
+        const auto cmp = calculate(t, Method::compare_linear_slopes, {1, 2});
+        check(cmp.rows.size() == 4 && cmp.curves.size() == 2, "compare_linear_slopes structure mismatch");
+        check(number(cmp.rows[0][4]).value() < 1e-4, "compare_linear_slopes failed to detect slope difference");
+
+        auto d = new_table(L"Deming", TableKind::xy);
+        d.rows = {{{L"1"}, {L"2.1"}, {}}, {{L"2"}, {L"3.9"}, {}}, {{L"3"}, {L"6.2"}, {}},
+                  {{L"4"}, {L"7.9"}, {}}, {{L"5"}, {L"10.1"}, {}}};
+        const auto dem = calculate(d, Method::deming_regression, {1});
+        require_close(dem.rows[0][2], 2.0, 0.1);
+        check(dem.curves.size() == 1 && number(dem.rows[0][3]).has_value(), "deming_regression curve/SE missing");
+        d.rows.resize(2);
+        expect_throw([&] { calculate(d, Method::deming_regression, {1}); }, "deming_regression <3 pairs must throw");
+    }
+
+    // 16. logistic_regression & 17. poisson_regression
+    {
+        auto lr = new_table(L"Logistic", TableKind::xy);
+        lr.rows = {{{L"1"}, {L"0"}, {}}, {{L"2"}, {L"0"}, {}}, {{L"3"}, {L"1"}, {}},
+                   {{L"4"}, {L"0"}, {}}, {{L"5"}, {L"1"}, {}}, {{L"6"}, {L"1"}, {}},
+                   {{L"7"}, {L"1"}, {}}, {{L"8"}, {L"1"}, {}}};
+        const auto lres = calculate(lr, Method::logistic_regression, {1});
+        check(lres.rows.size() == 9 && lres.curves.size() == 1 && number(lres.rows[2][2]).value() > 1.0,
+              "logistic_regression mismatch");
+        lr.rows[0][1].text = L"2";
+        expect_throw([&] { calculate(lr, Method::logistic_regression, {1}); }, "logistic non-binary must throw");
+
+        auto pr = new_table(L"Poisson", TableKind::xy);
+        pr.rows = {{{L"0"}, {L"2"}, {}}, {{L"1"}, {L"4"}, {}}, {{L"2"}, {L"8"}, {}},
+                   {{L"3"}, {L"15"}, {}}, {{L"4"}, {L"30"}, {}}};
+        const auto pres = calculate(pr, Method::poisson_regression, {1});
+        check(pres.rows.size() == 7 && pres.curves.size() == 1, "poisson_regression mismatch");
+        require_close(pres.rows[2][2], 2.0, 0.25); // IRR ~ 2
+        pr.rows[0][1].text = L"-1";
+        expect_throw([&] { calculate(pr, Method::poisson_regression, {1}); }, "poisson negative count must throw");
+    }
+
+    // 18. fit_spline_lowess & 19. smooth_differentiate_integrate
+    {
+        auto t = new_table(L"Curve", TableKind::xy);
+        for (int i = 0; i <= 6; ++i) {
+            const double x = static_cast<double>(i);
+            t.rows.push_back({{number_text(x)}, {number_text(x * x)}, {}});
+        }
+        for (double mode : {0., 1., 2.}) {
+            Analysis cmd{0, t.id, L"Spline", static_cast<unsigned>(Method::fit_spline_lowess), {1}, mode};
+            const auto sr = analyze(t, cmd);
+            check(sr.rows.size() == 7 && sr.curves.size() == 1 && sr.curves[0].points.size() == 151,
+                  "fit_spline_lowess output mismatch");
+        }
+        for (double mode : {0., 1., 2., 3.}) {
+            Analysis cmd{0, t.id, L"Calc", static_cast<unsigned>(Method::smooth_differentiate_integrate), {1}, mode};
+            const auto cr = analyze(t, cmd);
+            check(cr.rows.size() == 7 && cr.curves.size() == 1, "smooth_differentiate_integrate mismatch");
+            if (mode == 1.) require_close(cr.rows[3][3], 6.0, 1e-6); // d/dx(x^2) at x=3 is 6
+            if (mode == 2.) require_close(cr.rows[3][3], 2.0, 1e-6); // d2/dx2(x^2) is 2
+            if (mode == 3.) require_close(cr.rows.back()[3], 73., 1e-6); // trapezoidal integral of x^2 on 0..6
+        }
+        t.rows.resize(3);
+        expect_throw([&] { analyze(t, {0, t.id, L"Spline3", static_cast<unsigned>(Method::fit_spline_lowess), {1}, 0.}); },
+                     "spline <4 pts must throw");
+        expect_throw([&] { analyze(t, {0, t.id, L"SG3", static_cast<unsigned>(Method::smooth_differentiate_integrate), {1}, 0.}); },
+                     "Savitzky-Golay <5 pts must throw");
+    }
+
+    // 20. row_statistics
+    {
+        auto g = new_table(L"RowStats", TableKind::grouped);
+        g.rows = {{{L"R1"}, {L"2"}, {L"4"}, {L"10"}, {L"14"}},
+                  {{L"R2"}, {L"6"}, {L"8"}, {L"20"}, {L"24"}}};
+        const auto rs = calculate(g, Method::row_statistics, g.value_columns());
+        check(rs.rows.size() == 4, "row_statistics row count mismatch");
+        require_close(rs.rows[0][3], 3.0, 1e-8);
+        require_close(rs.rows[1][3], 12.0, 1e-8);
+        g.rows.clear();
+        expect_throw([&] { calculate(g, Method::row_statistics, g.value_columns()); }, "empty row_statistics must throw");
+    }
+}
+
+void test_r2_curves() {
+    auto make_xy = [](const std::wstring& name, auto fn, double x0, double dx, int n) {
+        auto t = new_table(name, TableKind::xy);
+        t.id = 1;
+        for (int i = 0; i < n; ++i) {
+            const double x = x0 + dx * i;
+            t.rows.push_back({{number_text(x, 12)}, {number_text(fn(x), 12)}, {}});
+        }
+        return t;
+    };
+    auto fit_ok = [](const Table& t, Method m, std::optional<double> fixed3 = std::nullopt) {
+        Analysis a{0, t.id, method_label(m), static_cast<unsigned>(m), {1}};
+        if (fixed3) a.fixed_parameters[3] = *fixed3;
+        const auto r = analyze(t, a);
+        check(!r.rows.empty() && r.curves.size() == 1 && r.curves[0].points.size() >= 50,
+              "R2 curve fit did not produce rows and curve");
+        check(is_fit(m) && !nonlinear_parameter_labels(m).empty(), "curve model metadata missing");
+        return r;
+    };
+
+    // 1..22 curve models
+    fit_ok(make_xy(L"2PD", [](double x) { return 5. + 40. * std::exp(-1.5 * x) + 20. * std::exp(-.2 * x); }, 0., .5, 21),
+           Method::two_phase_decay);
+    fit_ok(make_xy(L"2PA", [](double x) { return 2. + 30. * (1. - std::exp(-1.2 * x)) + 20. * (1. - std::exp(-.15 * x)); }, 0., .5, 21),
+           Method::two_phase_association);
+    fit_ok(make_xy(L"PTD", [](double x) { return x <= 3. ? 50. : 10. + 40. * std::exp(-.6 * (x - 3.)); }, 0., 1., 12),
+           Method::plateau_then_decay);
+
+    const auto ldr3 = fit_ok(make_xy(L"LDR3", [](double x) { return 5. + 90. / (1. + std::pow(10., -1. - x)); }, -3., .5, 13),
+                             Method::log_dose_response_3p);
+    require_close(fitted_term(ldr3, L"EC50")[2], 0.1, 1e-4);
+
+    const auto dr5 = fit_ok(make_xy(L"DR5P", [](double x) {
+        const double w = std::log(std::pow(2., 1. / 1.5) - 1.) + (-1. - x) * 1.2 * std::numbers::ln10;
+        return 10. + 80. / std::pow(1. + std::exp(w), 1.5);
+    }, -4., .5, 15), Method::dose_response_5p);
+    require_close(fitted_term(dr5, L"EC50")[2], 0.1, 0.02);
+
+    const auto bell = fit_ok(make_xy(L"Bell", [](double x) {
+        const double f1 = 1. / (1. + std::pow(10., x - (-2.)));
+        const double f2 = 1. / (1. + std::pow(10., 1. - x));
+        return 100. + (10. - 100.) * f1 + (90. - 100.) * f2;
+    }, -4., .5, 17), Method::bell_shaped_dose_response);
+    check(fitted_term(bell, L"EC50_1").size() >= 3 && fitted_term(bell, L"EC50_2").size() >= 3,
+          "bell_shaped_dose_response multi-EC50 missing");
+
+    const auto biph = fit_ok(make_xy(L"Biph", [](double x) {
+        const double f1 = 1. / (1. + std::pow(10., -2.5 - x));
+        const double f2 = 1. / (1. + std::pow(10., 0.5 - x));
+        return 5. + 95. * (0.4 * f1 + 0.6 * f2);
+    }, -4., .5, 17), Method::biphasic_dose_response);
+    check(fitted_term(biph, L"EC50_1").size() >= 3 && fitted_term(biph, L"EC50_2").size() >= 3,
+          "biphasic_dose_response multi-EC50 missing");
+
+    fit_ok(make_xy(L"TotNS", [](double x) { return 80. * x / (5. + x) + 2. * x + 3.; }, 0., 2., 12),
+           Method::one_site_total_ns);
+    fit_ok(make_xy(L"TwoSite", [](double x) { return 50. * x / (0.5 + x) + 90. * x / (15. + x); }, 0., 2., 15),
+           Method::two_site_specific);
+    fit_ok(make_xy(L"HillBind", [](double x) { return 100. * std::pow(x, 1.8) / (std::pow(4., 1.8) + std::pow(x, 1.8)); }, 0., 1., 12),
+           Method::one_site_hill);
+
+    const auto osc = fit_ok(make_xy(L"1SC", [](double x) { return 10. + 90. / (1. + std::pow(10., x - (-1.))); }, -3., .5, 13),
+                            Method::one_site_competition);
+    require_close(fitted_term(osc, L"IC50")[2], 0.1, 1e-4);
+
+    const auto tsc = fit_ok(make_xy(L"2SC", [](double x) {
+        return 5. + 95. * (0.4 / (1. + std::pow(10., x - (-2.5))) + 0.6 / (1. + std::pow(10., x - 0.5)));
+    }, -4., .5, 17), Method::two_site_competition);
+    check(fitted_term(tsc, L"IC50Hi").size() >= 3 && fitted_term(tsc, L"IC50Lo").size() >= 3,
+          "two_site_competition multi-IC50 missing");
+
+    fit_ok(make_xy(L"Allo", [](double x) { return 120. * std::pow(x, 2.) / (std::pow(5., 2.) + std::pow(x, 2.)); }, 0., 1., 12),
+           Method::allosteric_sigmoidal);
+    fit_ok(make_xy(L"SubInh", [](double x) { return 100. * x / (2. + x * (1. + x / 12.)); }, 0., 2., 14),
+           Method::substrate_inhibition);
+
+    // competitive_inhibition: fixed [I] enforcement + recovery
+    const auto comp_t = make_xy(L"CompInh", [](double x) { return 100. * x / (4. * (1. + 2. / 2.) + x); }, 0., 2., 10);
+    {
+        bool rejected = false;
+        try {
+            calculate(comp_t, Method::competitive_inhibition, {1});
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        check(rejected, "competitive_inhibition without fixed [I] must throw");
+    }
+    const auto comp_r = fit_ok(comp_t, Method::competitive_inhibition, 2.0);
+    require_close(fitted_term(comp_r, L"Vmax")[2], 100., 1e-3);
+
+    const auto lto = fit_ok(make_xy(L"Origin", [](double x) { return 3.5 * x; }, -2., 1., 7),
+                            Method::line_through_origin);
+    require_close(fitted_term(lto, L"Inclinação")[2], 3.5, 1e-6);
+
+    fit_ok(make_xy(L"Seg", [](double x) { return x <= 4. ? 2. + 3. * x : 14. + 0.5 * (x - 4.); }, 0., 1., 10),
+           Method::segmental_linear);
+
+    const auto semi = fit_ok(make_xy(L"Semi", [](double x) { return 10. + 25. * std::log10(x); }, 1., 10., 10),
+                             Method::semilog_line);
+    require_close(fitted_term(semi, L"Inclinação")[2], 25., 1e-5);
+
+    fit_ok(make_xy(L"BetaG", [](double x) {
+        const double ym = 50., te = 12., tm = 7.;
+        return ym * (1. + (te - x) / (te - tm)) * std::pow(x / te, te / (te - tm));
+    }, 1., 1., 11), Method::beta_growth);
+
+    fit_ok(make_xy(L"DampedSine", [](double x) { return 10. * std::exp(-0.15 * x) * std::sin(2. * std::numbers::pi * x / 4. + 0.3); }, -1., .5, 25),
+           Method::damped_sine_wave);
+    fit_ok(make_xy(L"ExpPlat", [](double x) { return 80. - (80. - 5.) * std::exp(-0.4 * x); }, -2., 1., 12),
+           Method::exponential_plateau);
+    fit_ok(make_xy(L"LQSurv", [](double x) { return 1.0 * std::exp(-(0.12 * x + 0.02 * x * x)); }, -1., 1., 10),
+           Method::linear_quadratic_survival);
+
+    // Domain guards: negative X rejected on domain-restricted models, allowed on unrestricted models
+    const auto neg_xy = make_xy(L"NegX", [](double x) { return x + 10.; }, -2., 1., 6);
+    for (Method m : {Method::one_site_total_ns, Method::two_site_specific, Method::one_site_hill,
+                     Method::allosteric_sigmoidal, Method::substrate_inhibition, Method::beta_growth,
+                     Method::semilog_line}) {
+        bool threw = false;
+        try {
+            calculate(neg_xy, m, {1});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "domain-restricted model accepted negative/non-positive X");
+    }
+    const auto zero_x = make_xy(L"ZeroX", [](double x) { return x + 1.; }, 0., 1., 5);
+    {
+        bool threw = false;
+        try {
+            calculate(zero_x, Method::semilog_line, {1});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "semilog_line accepted X = 0");
+    }
+}
+
+void test_r2_plots() {
+    WorkingFiles work;
+    Project p;
+
+    auto col = new_table(L"ColPlots", TableKind::column);
+    col.id = p.id();
+    col.columns = {{L"Antes"}, {L"Depois"}, {L"Extra"}};
+    col.rows = {{{L"10"}, {L"14"}, {L"12"}}, {{L"12"}, {L"18"}, {L"15"}},
+                {{L"11"}, {L"16"}, {L"14"}}, {{L"13"}, {L"19"}, {L"17"}}};
+    p.tables.push_back(col);
+
+    auto xy = new_table(L"XYPlots", TableKind::xy);
+    xy.id = p.id();
+    xy.rows = {{{L"-2.5"}, {L"0.001"}, {L"10"}}, {{L"0.0"}, {L"0.5"}, {L"20"}},
+               {{L"2.0"}, {L"0.01"}, {L"35"}}, {{L"3.0"}, {L"0.002"}, {L"25"}}};
+    p.tables.push_back(xy);
+
+    auto parts = new_table(L"Parts", TableKind::parts);
+    parts.id = p.id();
+    parts.rows = {{{L"Alfa"}, {L"30"}}, {{L"Beta"}, {L"50"}}, {{L"Gama"}, {L"20"}}};
+    p.tables.push_back(parts);
+
+    auto forest_t = new_table(L"ForestBracket", TableKind::column);
+    forest_t.id = p.id();
+    forest_t.columns = {{L"Estudo", Role::label}, {L"OR", Role::value}, {L"IC_inf", Role::value}, {L"IC_sup", Role::value}};
+    forest_t.rows = {{{L"Estudo 1"}, {L"1.5"}, {L"0.9"}, {L"2.1"}}, {{L"Estudo 2"}, {L"2.3"}, {L"1.4"}, {L"3.2"}}};
+    p.tables.push_back(forest_t);
+
+    auto volcano_col = new_table(L"VolcanoCol", TableKind::column);
+    volcano_col.id = p.id();
+    volcano_col.columns = {{L"Gene", Role::label}, {L"log2FC", Role::value}, {L"p", Role::value}};
+    volcano_col.rows = {{{L"TP53"}, {L"-2.1"}, {L"0.001"}}, {{L"GAPDH"}, {L"0.2"}, {L"0.6"}}, {{L"MYC"}, {L"2.5"}, {L"0.0005"}}};
+    p.tables.push_back(volcano_col);
+
+    auto grp = new_table(L"Grouped", TableKind::grouped);
+    grp.id = p.id();
+    grp.rows = {{{L"T1"}, {L"5"}, {L"7"}, {L"12"}, {L"14"}}, {{L"T2"}, {L"8"}, {L"10"}, {L"18"}, {L"20"}}};
+    p.tables.push_back(grp);
+
+    Analysis norm_an{p.id(), col.id, L"Norm", static_cast<unsigned>(Method::normality_tests), {0, 1}};
+    p.analyses.push_back(norm_an);
+
+    const auto check_plot = [&](std::uint32_t tid, PlotKind kind, std::uint32_t fit = 0, const std::wstring& tag = L"") {
+        Graph g{p.id(), tid, L"Plot", kind};
+        g.fit = fit;
+        const auto fig = draw_graph(p, g, 800, 520);
+        check(fig.shapes.size() > 8, "new PlotKind rendered too few shapes");
+        const auto svg_path = work.path / (L"plot_" + std::to_wstring(static_cast<unsigned>(kind)) + tag + L".svg");
+        export_svg(svg_path, fig);
+        const auto svg = read_text(svg_path);
+        if (kind != PlotKind::donut && kind != PlotKind::pie) {
+            check(svg.find(L"stroke-width=\"") != std::wstring::npos, "SVG export missing stroke-width");
+        }
+        return std::pair{fig, svg};
+    };
+
+    check_plot(col.id, PlotKind::before_after);
+    check_plot(col.id, PlotKind::bars_dots);
+    const auto [area_fig, area_svg] = check_plot(xy.id, PlotKind::area_plot);
+    check(area_svg.find(L"fill-opacity=\"") != std::wstring::npos, "area_plot SVG missing fill-opacity");
+    const auto [donut_fig, donut_svg] = check_plot(parts.id, PlotKind::donut);
+    check(std::ranges::any_of(donut_fig.shapes, [](const auto& s) { return s.kind == Shape::Kind::dot; }),
+          "donut cutout missing");
+    check_plot(forest_t.id, PlotKind::forest, 0, L"_bracket");
+    check_plot(col.id, PlotKind::forest, 0, L"_colci");
+    check_plot(xy.id, PlotKind::volcano, 0, L"_xy");
+    check_plot(volcano_col.id, PlotKind::volcano, 0, L"_col");
+    check_plot(col.id, PlotKind::qq_plot, 0, L"_unlinked");
+    check_plot(col.id, PlotKind::qq_plot, norm_an.id, L"_linked");
+    check_plot(grp.id, PlotKind::grouped_dots);
+    check_plot(col.id, PlotKind::horizontal_bars, 0, L"_col");
+    check_plot(parts.id, PlotKind::horizontal_bars, 0, L"_parts");
+}
+
+void test_r2_transforms_and_utilities() {
+    auto expect_throw = [](auto&& fn, const char* msg) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, msg);
+    };
+
+    auto src = new_table(L"Src", TableKind::column);
+    src.id = 1;
+    src.columns = {{L"Rótulo", Role::label}, {L"A"}, {L"B"}};
+    src.rows = {{{L"L1"}, {L"0.2"}, {L"10"}},
+                {{L"L2"}, {L"0.5"}, {L"20"}},
+                {{L"L3"}, {L"0.8"}, {L"30"}},
+                {{L"L4"}, {L"-0.2"}, {L"40"}}};
+
+    auto run_tr = [&](TransformOperation op, double param = 1.0) {
+        Table dst;
+        dst.id = 2;
+        dst.name = L"Dst";
+        dst.transform = TableTransform{src.id, op, TransformTarget::values, param};
+        calculate_transform(dst, src);
+        return dst;
+    };
+
+    // 17..24 TransformOperations
+    {
+        const auto logit_t = run_tr(TransformOperation::logit);
+        require_close(logit_t.at(0, 1).text, std::log(0.2 / 0.8), 1e-8);
+        check(logit_t.at(3, 1).text.empty(), "logit negative must clear cell");
+
+        const auto rank_t = run_tr(TransformOperation::rank_values);
+        require_close(rank_t.at(0, 1).text, 2.0, 1e-8);
+        require_close(rank_t.at(3, 1).text, 1.0, 1e-8);
+
+        const auto abs_t = run_tr(TransformOperation::absolute_value);
+        require_close(abs_t.at(3, 1).text, 0.2, 1e-8);
+
+        const auto asin_t = run_tr(TransformOperation::arcsine_sqrt);
+        require_close(asin_t.at(1, 1).text, std::asin(std::sqrt(0.5)), 1e-8);
+        check(asin_t.at(3, 1).text.empty(), "arcsine_sqrt negative must clear cell");
+
+        const auto dfm = run_tr(TransformOperation::divide_first_mean, 2.0);
+        require_close(dfm.at(0, 2).text, 10. / 15., 1e-8); // first 2 of col B: mean(10,20)=15
+
+        const auto dlm = run_tr(TransformOperation::divide_last_mean, 2.0);
+        require_close(dlm.at(3, 2).text, 40. / 35., 1e-8); // last 2 of col B: mean(30,40)=35
+
+        const auto pdb = run_tr(TransformOperation::percent_diff_baseline, 2.0);
+        require_close(pdb.at(2, 2).text, 100. * (30. - 15.) / 15., 1e-8);
+
+        const auto csum = run_tr(TransformOperation::cumulative_sum);
+        require_close(csum.at(0, 2).text, 10., 1e-8);
+        require_close(csum.at(3, 2).text, 100., 1e-8);
+
+        expect_throw([&] { validate_transform({1, TransformOperation::divide_first_mean, TransformTarget::values, 0.}); },
+                     "baseline k=0 must throw");
+    }
+
+    // 6 Table Manipulation Utilities
+    {
+        const auto tr = transpose_table(src, L"Transposta");
+        check(tr.columns.size() == 5 && tr.rows.size() == 2 && tr.at(0, 0).text == L"A" && tr.at(1, 4).text == L"40",
+              "transpose_table mismatch");
+        expect_throw([&] { transpose_table(src, L""); }, "empty transpose name must throw");
+
+        auto sortable = src;
+        sort_table_rows(sortable, 1, true);
+        require_close(sortable.at(0, 1).text, -0.2, 1e-8);
+        sort_table_rows(sortable, 1, false);
+        require_close(sortable.at(0, 1).text, 0.8, 1e-8);
+        expect_throw([&] { sort_table_rows(sortable, 99, true); }, "sort out-of-range col must throw");
+
+        auto rev = src;
+        reverse_table_rows(rev);
+        check(rev.at(0, 0).text == L"L4" && rev.at(3, 0).text == L"L1", "reverse_table_rows mismatch");
+
+        auto linked = run_tr(TransformOperation::absolute_value);
+        expect_throw([&] { sort_table_rows(linked, 1, true); }, "sorting transform table must throw");
+        expect_throw([&] { reverse_table_rows(linked); }, "reversing transform table must throw");
+
+        const auto sampled = prune_table_rows(src, 2, false, L"Sampled");
+        check(sampled.rows.size() == 2 && sampled.at(1, 0).text == L"L3", "prune_table_rows sampling mismatch");
+        const auto averaged = prune_table_rows(src, 2, true, L"Averaged");
+        check(averaged.rows.size() == 2, "prune_table_rows averaged row count mismatch");
+        require_close(averaged.at(0, 2).text, 15.0, 1e-8);
+        expect_throw([&] { prune_table_rows(src, 1, false, L"Bad"); }, "prune step < 2 must throw");
+
+        const auto sub_base = remove_baseline_table(src, 2, 0, L"SubBase");
+        require_close(sub_base.at(0, 2).text, 0., 1e-8);
+        const auto div_base = remove_baseline_table(src, 2, 1, L"DivBase");
+        require_close(div_base.at(1, 2).text, 1., 1e-8);
+        const auto pct_base = remove_baseline_table(src, 2, 2, L"PctBase");
+        require_close(pct_base.at(2, 2).text, 0., 1e-8);
+        expect_throw([&] { remove_baseline_table(src, 2, 9, L"BadMode"); }, "invalid baseline mode must throw");
+
+        const auto lin_series = create_series_table(L"LinSeries", 0., 10., 6, false);
+        check(lin_series.rows.size() == 6, "create_series_table linear count mismatch");
+        require_close(lin_series.at(3, 0).text, 6., 1e-8);
+        const auto log_series = create_series_table(L"LogSeries", 1., 1000., 4, true);
+        require_close(log_series.at(1, 0).text, 10., 1e-8);
+        require_close(log_series.at(2, 0).text, 100., 1e-8);
+        expect_throw([&] { create_series_table(L"BadLog", 0., 10., 5, true); }, "log series starting at 0 must throw");
+        expect_throw([&] { create_series_table(L"BadOrder", 10., 1., 5, false); }, "series start >= end must throw");
+    }
+}
+
+void test_tutorials() {
+    const auto& tutorials = all_tutorials();
+    check(!tutorials.empty(), "all_tutorials() is empty");
+
+    // 1. Coverage invariants
+    for (int k = 0; k <= static_cast<int>(TableKind::nested); ++k) {
+        const auto kind = static_cast<TableKind>(k);
+        check(find_tutorial(TutorialCategory::table_kind, static_cast<std::uint32_t>(kind)) != nullptr,
+              "missing tutorial for TableKind");
+        for (const auto m : compatible_methods(kind)) {
+            const auto* entry = find_tutorial(is_fit(m) ? TutorialCategory::curve_fit : TutorialCategory::analysis,
+                                              static_cast<std::uint32_t>(m));
+            check(entry != nullptr, "missing tutorial for compatible Method");
+        }
+        for (const auto p : compatible_plots(kind)) {
+            check(find_tutorial(TutorialCategory::plot, static_cast<std::uint32_t>(p)) != nullptr,
+                  "missing tutorial for compatible PlotKind");
+        }
+    }
+    check(find_tutorial(TutorialCategory::analysis, static_cast<std::uint32_t>(Method::simulation)) != nullptr,
+          "missing tutorial for Method::simulation");
+    for (std::uint32_t p = 0; p <= static_cast<std::uint32_t>(PlotKind::horizontal_bars); ++p) {
+        check(find_tutorial(TutorialCategory::plot, p) != nullptr, "missing tutorial for PlotKind ordinal");
+    }
+    for (std::uint32_t op = 0; op <= static_cast<std::uint32_t>(TransformOperation::cumulative_sum); ++op) {
+        check(find_tutorial(TutorialCategory::transform, op) != nullptr, "missing tutorial for TransformOperation");
+    }
+    for (std::uint32_t u = static_cast<std::uint32_t>(UtilityId::transpose);
+         u <= static_cast<std::uint32_t>(UtilityId::paste_transpose); ++u) {
+        check(find_tutorial(TutorialCategory::utility, u) != nullptr, "missing tutorial for UtilityId");
+    }
+    check(find_tutorial(TutorialCategory::layout, 0u) != nullptr, "missing tutorial for Layout");
+
+    // 2. Execute every tutorial sample, validate save/load, check text hygiene, and run feature
+    WorkingFiles work;
+    const auto contains_forbidden = [](const std::wstring& s) {
+        std::wstring low = s;
+        for (auto& ch : low) ch = static_cast<wchar_t>(std::towlower(ch));
+        return low.find(L"graphpad") != std::wstring::npos || low.find(L"prism") != std::wstring::npos;
+    };
+
+    for (std::size_t idx = 0; idx < tutorials.size(); ++idx) {
+        const auto& entry = tutorials[idx];
+        check(!entry.title.empty() && !entry.summary.empty() && !entry.formula.empty() && !entry.steps.empty(),
+              "tutorial entry has empty documentation fields");
+        check(!contains_forbidden(entry.title) && !contains_forbidden(entry.summary) &&
+              !contains_forbidden(entry.formula), "tutorial text contains forbidden brand name");
+        for (const auto& step : entry.steps) {
+            check(!step.empty() && !contains_forbidden(step), "tutorial step empty or contains forbidden brand name");
+        }
+
+        Project p;
+        const auto id = entry.load_sample(p);
+        check(id != 0, "tutorial load_sample returned 0");
+        const auto path = work.path / (L"tut_" + std::to_wstring(idx) + L".graphium");
+        save_project(path, p);
+        const auto reloaded = load_project(path);
+
+        if (entry.category == TutorialCategory::analysis || entry.category == TutorialCategory::curve_fit) {
+            const auto* a = reloaded.find_analysis(id);
+            check(a != nullptr, "tutorial analysis record missing after load_sample");
+            const auto* t = reloaded.find_table(a->table);
+            check(t != nullptr, "tutorial analysis table missing");
+            const auto res = analyze(*t, *a);
+            check(!res.headings.empty() && !res.rows.empty(), "tutorial analysis returned empty output");
+        } else if (entry.category == TutorialCategory::plot) {
+            const auto* g = reloaded.find_graph(id);
+            check(g != nullptr, "tutorial graph record missing after load_sample");
+            const auto fig = draw_graph(reloaded, *g, 800, 500);
+            check(fig.shapes.size() > 5, "tutorial graph rendered too few shapes");
+        } else if (entry.category == TutorialCategory::layout) {
+            check(!reloaded.layouts.empty() && reloaded.layouts.back().id == id, "tutorial layout missing");
+            const auto fig = draw_layout(reloaded, reloaded.layouts.back(), 900, 600);
+            check(fig.shapes.size() > 10, "tutorial layout rendered too few shapes");
+        } else if (entry.category == TutorialCategory::transform) {
+            const auto* dst = reloaded.find_table(id);
+            check(dst != nullptr && dst->transform.has_value(), "tutorial transform table missing");
+            const auto* src = reloaded.find_table(dst->transform->source);
+            check(src != nullptr, "tutorial transform source missing");
+            Table check_dst = *dst;
+            calculate_transform(check_dst, *src);
+            check(!check_dst.rows.empty(), "tutorial transform produced empty table");
+        } else {
+            check(reloaded.find_table(id) != nullptr, "tutorial table/utility missing table");
+        }
+    }
+}
+
+void test_presets() {
+    for (const auto kind : all_ui_presets()) {
+        const auto m = ui_preset_metrics(kind);
+        check(m.paper == RGB(255, 255, 255) && m.surface == RGB(247, 247, 248) &&
+              m.accent == RGB(0, 47, 167) && m.active_tint == RGB(234, 239, 252) &&
+              m.font_face == L"Segoe UI" && m.corner_radius >= 4 && m.corner_radius <= 8,
+              "UI preset broke Swiss visual guardrails");
+    }
+    check(ui_preset_metrics(UiPresetKind::swiss_compact).rail_width < ui_preset_metrics(UiPresetKind::swiss_standard).rail_width &&
+          ui_preset_metrics(UiPresetKind::swiss_standard).rail_width < ui_preset_metrics(UiPresetKind::swiss_comfort).rail_width,
+          "UI presets do not vary layout metrics");
+
+    for (const auto kind : all_graph_presets()) {
+        const auto m = graph_preset_metrics(kind);
+        check(m.paper == RGB(255, 255, 255) && m.surface == RGB(247, 247, 248) &&
+              m.accent == RGB(0, 47, 167) && m.font_face == L"Segoe UI",
+              "Graph preset broke Swiss visual guardrails");
+        Graph g;
+        apply_graph_preset(g, kind);
+        check(g.preset == kind && g.stroke_width == m.stroke_width && g.marker_radius == m.marker_radius,
+              "apply_graph_preset mismatch");
+    }
+
+    for (const auto kind : all_table_presets()) {
+        const auto m = table_preset_metrics(kind);
+        check(m.paper == RGB(255, 255, 255) && m.surface == RGB(247, 247, 248) &&
+              m.accent == RGB(0, 47, 167) && m.font_face == L"Segoe UI" &&
+              m.corner_radius >= 4 && m.corner_radius <= 8,
+              "Table preset broke Swiss visual guardrails");
+    }
+    check(table_preset_metrics(TablePresetKind::compact_analytical).grid_row_height <
+          table_preset_metrics(TablePresetKind::swiss_grid).grid_row_height &&
+          table_preset_metrics(TablePresetKind::swiss_grid).grid_row_height <
+          table_preset_metrics(TablePresetKind::clean_paper).grid_row_height,
+          "Table presets do not vary row height");
+
+    // Persistence via temporary LOCALAPPDATA (with RAII restoration)
+    WorkingFiles work;
+    struct EnvRestore {
+        bool had = false;
+        std::wstring prev;
+        EnvRestore() {
+            const DWORD needed = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+            if (needed > 0) {
+                prev.resize(needed);
+                const DWORD written = GetEnvironmentVariableW(L"LOCALAPPDATA", prev.data(), needed);
+                if (written > 0 && written < needed) {
+                    prev.resize(written);
+                    had = true;
+                }
+            }
+        }
+        ~EnvRestore() {
+            SetEnvironmentVariableW(L"LOCALAPPDATA", had ? prev.c_str() : nullptr);
+        }
+    } restore;
+    check(SetEnvironmentVariableW(L"LOCALAPPDATA", work.path.c_str()) != 0, "SetEnvironmentVariableW failed");
+    AppPresets custom{UiPresetKind::swiss_comfort, GraphPresetKind::accessible_okabe, TablePresetKind::clean_paper, false};
+    check(save_presets(custom), "save_presets failed");
+    const auto loaded = load_presets();
+    check(loaded == custom, "load_presets did not roundtrip custom presets");
+}
+
+void test_animations() {
+    check(max_transition_ms <= 250 && nav_transition_ms <= 250 && hover_transition_ms <= 250 &&
+          chart_transition_ms <= 250 && table_highlight_ms <= 250,
+          "animation duration exceeds 250 ms upper bound");
+
+    Tween tw;
+    tw.start(1000, 0.0, 100.0, 999u, true); // >250ms must clamp
+    check(tw.duration_ms == max_transition_ms, "Tween did not clamp duration to <= 250 ms");
+    double prev = -1.0;
+    for (std::uint64_t t = 0; t <= max_transition_ms; t += 25) {
+        const double e = ease_out_cubic(static_cast<double>(t) / max_transition_ms);
+        check(e >= prev && e >= 0.0 && e <= 1.0, "ease_out_cubic not monotonic in [0,1]");
+        prev = e;
+    }
+    check(tw.finished(1000 + max_transition_ms) && tw.value_at(1000 + max_transition_ms) == 100.0,
+          "Tween did not finish at <= 250 ms");
+
+    // Instant completion when disabled
+    Tween disabled;
+    disabled.start(500, 10.0, 90.0, 200u, false);
+    check(disabled.duration_ms == 0 && disabled.finished(500) && disabled.value_at(500) == 90.0,
+          "disabled Tween did not complete instantaneously");
+
+    AnimationManager mgr;
+    mgr.start_nav(100, 0.0, 200.0, true);
+    mgr.start_hover(100, 0.0, 1.0, 3, true);
+    mgr.start_chart(100, true);
+    mgr.start_table_highlight(100, 0, 5, true);
+    check(mgr.any_active(200), "AnimationManager should be active mid-transition");
+    check(!mgr.tick(100 + max_transition_ms), "AnimationManager did not complete by 250 ms");
+
+    // animate_figure preserves axis/title shapes (data_mark == false) while animating data marks
+    Project p;
+    auto col = new_table(L"Anim", TableKind::column);
+    col.id = p.id();
+    col.rows = {{{L"10"}, {L"20"}}, {{L"12"}, {L"22"}}};
+    p.tables.push_back(col);
+    Graph g{p.id(), col.id, L"Título Fixo", PlotKind::bars};
+    const auto target = draw_graph(p, g, 800, 500);
+    const auto mid = animate_figure(target, 0.4);
+    check(target.shapes.size() == mid.shapes.size(), "animate_figure changed shape count");
+    bool saw_static = false, saw_animated = false;
+    for (std::size_t i = 0; i < target.shapes.size(); ++i) {
+        const auto& a = target.shapes[i];
+        const auto& b = mid.shapes[i];
+        if (!a.data_mark) {
+            saw_static = true;
+            check(a.x == b.x && a.y == b.y && a.a == b.a && a.b == b.b && a.alpha == b.alpha,
+                  "animate_figure modified non-data axis/title shape");
+        } else if (a.kind == Shape::Kind::box && a.y != b.y) {
+            saw_animated = true;
+        }
+    }
+    check(saw_static && saw_animated, "animate_figure did not animate bars while preserving static axes");
+
+    // Fast non-blocking tick timing (1000 ticks < 50 ms)
+    const auto t0 = std::chrono::steady_clock::now();
+    mgr.start_chart(0, true);
+    for (std::uint64_t i = 1; i <= 1000; ++i) mgr.tick(i);
+    const auto elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    check(elapsed_ms < 50.0, "1000 AnimationManager ticks took >= 50 ms");
+}
+
+void test_pe_subsystem(const wchar_t* argv0) {
+    if (!argv0 || !*argv0) return;
+    const auto exe = std::filesystem::path(argv0).parent_path() / L"Graphium.exe";
+    if (!std::filesystem::is_regular_file(exe)) return;
+    std::ifstream in(exe, std::ios::binary);
+    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    check(bytes.size() >= 0x100 && bytes[0] == 0x4D && bytes[1] == 0x5A, "invalid PE MZ header in Graphium.exe");
+    const auto u16 = [&](std::size_t off) -> std::uint16_t {
+        return static_cast<std::uint16_t>(bytes[off]) | (static_cast<std::uint16_t>(bytes[off + 1]) << 8);
+    };
+    const auto u32 = [&](std::size_t off) -> std::uint32_t {
+        return static_cast<std::uint32_t>(bytes[off]) | (static_cast<std::uint32_t>(bytes[off + 1]) << 8) |
+               (static_cast<std::uint32_t>(bytes[off + 2]) << 16) | (static_cast<std::uint32_t>(bytes[off + 3]) << 24);
+    };
+    const std::size_t lfanew = u32(0x3C);
+    check(lfanew + 0x18 + 0x46 <= bytes.size() && u32(lfanew) == 0x00004550, "invalid PE signature in Graphium.exe");
+    const std::size_t opt = lfanew + 0x18;
+    check(u16(opt) == 0x20B, "Graphium.exe is not PE32+");
+    check(u16(opt + 0x44) == 2, "Graphium.exe PE Subsystem is not WINDOWS_GUI (2)");
+}
+
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -2228,6 +3417,15 @@ int wmain(int argc, wchar_t** argv) {
         test_graph_styles();
         test_project();
         test_binary_prism();
+        test_robustness();
+        test_r2_analyses();
+        test_r2_curves();
+        test_r2_plots();
+        test_r2_transforms_and_utilities();
+        test_tutorials();
+        test_presets();
+        test_animations();
+        test_pe_subsystem(argc > 0 ? argv[0] : nullptr);
         if (argc > 1) test_installation(argv[1]);
         std::cout << "Native core checks passed.\n";
     } catch (const std::exception& error) {

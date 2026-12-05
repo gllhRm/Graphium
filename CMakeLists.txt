@@ -5,7 +5,22 @@ if(NOT WIN32)
     message(FATAL_ERROR "Graphium requires Windows.")
 endif()
 
-add_library(graphium_core STATIC src/project.cpp src/prism_xml.cpp src/prism_binary.cpp src/analysis.cpp src/equation.cpp src/example.cpp src/plot.cpp src/transform.cpp src/script.cpp src/frequency.cpp)
+add_library(graphium_core STATIC
+    src/project.cpp
+    src/prism_xml.cpp
+    src/prism_binary.cpp
+    src/analysis.cpp
+    src/analysis_extra.cpp
+    src/equation.cpp
+    src/example.cpp
+    src/plot.cpp
+    src/transform.cpp
+    src/script.cpp
+    src/frequency.cpp
+    src/tutorial.cpp
+    src/presets.cpp
+    src/animation.cpp
+)
 target_compile_features(graphium_core PUBLIC cxx_std_20)
 target_include_directories(graphium_core PUBLIC src)
 target_compile_definitions(graphium_core PUBLIC UNICODE _UNICODE)

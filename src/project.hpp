@@ -13,19 +13,22 @@ namespace graphium {
 enum class TableKind : std::uint32_t { xy, column, grouped, contingency, survival, parts, variables, nested };
 enum class Role : std::uint32_t { value, x, label, auxiliary };
 enum class PlotKind : std::uint32_t { scatter, line, dots, bars, grouped, stacked, heatmap, histogram, survival, pie,
-                                        roc, bland_altman, boxplot, p_distribution, violin };
+                                        roc, bland_altman, boxplot, p_distribution, violin,
+                                        before_after, bars_dots, area_plot, donut, forest, volcano, qq_plot, grouped_dots, horizontal_bars };
 enum class ErrorBars : std::uint32_t { none, sd, sem };
 enum class Whiskers : std::uint32_t { min_max, tukey, p10, p5, p2_5, p1, all_points };
 enum class ViolinSmoothing : std::uint32_t { light, medium, heavy };
 enum class ViolinLine : std::uint32_t { hidden, solid, dashed, dotted };
 enum class ColorScheme : std::uint32_t { classic, okabe_ito, monochrome, pastel };
+enum class GraphPresetKind : std::uint32_t { swiss_scientific, publication_minimal, accessible_okabe, presentation_contrast };
 enum class FitWeighting : std::uint32_t { uniform, inverse_x, inverse_x_squared, fitted_y, fitted_y_squared, inverse_sd_squared };
 enum class StartBasis : std::uint32_t { constant, xmin, xmax, xmid, xrange, ymin, ymax, ymid, yrange, ymean };
 enum class ParameterMode : std::uint32_t { independent, shared, fixed };
 enum class EquationType : std::uint32_t { explicit_value, implicit_value, differential };
 enum class TransformOperation : std::uint32_t {
     offset, scale, divide, power, log10, natural_log, exp10, square_root, reciprocal,
-    normalize_range, percent_constant, percent_first, percent_last, subtract_first, subtract_last, z_score, gaussian_noise
+    normalize_range, percent_constant, percent_first, percent_last, subtract_first, subtract_last, z_score, gaussian_noise,
+    logit, rank_values, absolute_value, arcsine_sqrt, divide_first_mean, divide_last_mean, percent_diff_baseline, cumulative_sum
 };
 enum class TransformTarget : std::uint32_t { values, x, both };
 
@@ -83,7 +86,7 @@ struct UserEquation {
 
 enum class ComparisonTest : std::uint32_t {
     tukey, dunnett, bonferroni, sidak, holm_sidak, fisher_lsd, benjamini_hochberg, benjamini_yekutieli,
-    games_howell, tamhane_t2, dunn, dunn_unadjusted, benjamini_krieger_yekutieli, dunnett_t3
+    games_howell, tamhane_t2, dunn, dunn_unadjusted, benjamini_krieger_yekutieli, dunnett_t3, newman_keuls
 };
 enum class ComparisonScope : std::uint32_t { groups, rows, groups_in_rows, rows_in_groups, cells };
 enum class ComparisonPairs : std::uint32_t { all, control, selected };
@@ -152,6 +155,10 @@ struct Graph {
     CurveBand band = CurveBand::none;
     ColorScheme palette = ColorScheme::classic;
     bool grid = true;
+    GraphPresetKind preset = GraphPresetKind::swiss_scientific;
+    float stroke_width = 1.4f;
+    float marker_radius = 3.2f;
+    int title_size = 19;
 };
 
 struct Layout {
@@ -200,6 +207,12 @@ std::wstring transform_label(TransformOperation);
 std::wstring transform_parameter_label(TransformOperation);
 void validate_transform(const TableTransform&);
 void calculate_transform(Table& destination, const Table& source);
+Table transpose_table(const Table& source, std::wstring name);
+void sort_table_rows(Table& table, std::size_t col_index, bool ascending);
+void reverse_table_rows(Table& table);
+Table prune_table_rows(const Table& source, std::size_t step, bool average_blocks, std::wstring name);
+Table remove_baseline_table(const Table& source, std::size_t baseline_col, int mode, std::wstring name);
+Table create_series_table(std::wstring name, double start, double end, std::size_t count, bool logarithmic);
 TextRows parse_delimited(std::wstring_view, wchar_t delimiter);
 wchar_t detect_delimiter(std::wstring_view);
 std::wstring format_delimited(const TextRows&, wchar_t delimiter);
